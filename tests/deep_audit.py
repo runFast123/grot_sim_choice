@@ -480,6 +480,15 @@ def audit_mcx_contract_resolution():
         all_rows = rows
     client = app.test_client()
     saved = server.scrip_master
+    # The endpoints compare expiries with today's date; pin it to the fixture
+    # date so these December-2026 contracts are still live whenever this runs.
+    real_date = datetime.date
+
+    class FrozenDate(real_date):
+        @classmethod
+        def today(cls):
+            return today
+    datetime.date = FrozenDate
     try:
         server.scrip_master = None
         r = client.get('/api/scrip/resolve?symbol=GOLD')
@@ -494,6 +503,7 @@ def audit_mcx_contract_resolution():
         assert 580051 not in tokens and 111111 not in tokens, "search must hide options and expired contracts"
         assert tokens[:2] == [495213, 559933], f"GOLD futures (nearest expiry first) must rank above spot: {tokens}"
     finally:
+        datetime.date = real_date
         server.scrip_master = saved
 
     with open(os.path.join(ROOT, INDEX_FILE), "r", encoding="utf-8") as f:
@@ -504,6 +514,91 @@ def audit_mcx_contract_resolution():
         "placeholder MCX tokens must be gone"
     print("PASS: GOLD/SILVER resolve to the nearest live future with correct per-lot multipliers.")
 
+def audit_strike_price_lookup():
+    print("\n==================================================")
+    print("8. AUDITING STRIKE-PRICE CONTRACT LOOKUP")
+    print("==================================================")
+    import server
+
+    def row(symbol, token, expiry, instrument, opt="XX", strike=-1, segment="2", lot=65, divisor=100):
+        return {"Exchange": {"2": "NSEFO", "4": "BSEFO", "5": "MCX", "13": "NSECDS"}[segment], "Segment": segment,
+                "Token": str(token), "Symbol": symbol, "SecName": f"{symbol}|{expiry}", "SecDesc": symbol,
+                "Instrument": instrument, "Expiry": expiry, "OptionType": opt,
+                "StrikePrice": str(int(round(strike * divisor))) if strike > 0 else "-1", "PriceDivisor": str(divisor),
+                "MarketLot": str(lot), "PriceUnit": "", "QtyUnit": ""}
+
+    # Field shapes copied from Choice's scrip master (Dec 2026)
+    rows = [
+        row("NIFTY", 58875, "29DEC26", "FUTIDX"),
+        row("NIFTY", 47804, "15DEC26", "OPTIDX", "CE", 25350),
+        row("NIFTY", 47805, "15DEC26", "OPTIDX", "PE", 25350),
+        row("NIFTY", 47806, "15DEC26", "OPTIDX", "CE", 25400),
+        row("NIFTY", 11111, "01DEC26", "OPTIDX", "CE", 25350),          # expired
+        row("BANKNIFTY", 58872, "29DEC26", "FUTIDX", lot=30),
+        row("SENSEX", 70001, "17DEC26", "OPTIDX", "CE", 81000, segment="4", lot=20),
+        row("GOLD", 600001, "23DEC26", "OPTFUT", "CE", 130000, segment="5", lot=1),
+        row("USDINR", 1584, "29DEC26", "OPTCUR", "PE", 92.5, segment="13", lot=1000, divisor=10000000),
+    ]
+    rows[7].update({"PriceUnit": "10  GRMS ", "QtyUnit": "KGS  "})
+    today = datetime.date(2026, 12, 8)
+
+    # Cash names map onto the derivatives symbol, cash segments onto F&O
+    sym, found = server.contract_rows("NIFTY 50", "1", today=today, rows=rows)
+    assert sym == "NIFTY" and {r["Token"] for r in found} == {"58875", "47804", "47805", "47806"}, (sym, found)
+    assert server.contract_rows("NIFTY BANK", "2", today=today, rows=rows)[0] == "BANKNIFTY"
+    assert server.contract_rows("GOLD FUT 2026-12-04", "5", today=today, rows=rows)[0] == "GOLD"
+
+    resolved, chain = server.build_chain("NIFTY", "2", today=today, rows=rows)
+    assert [e["expiry"] for e in chain] == ["2026-12-15", "2026-12-29"], chain
+    assert chain[0]["strikes"] == [25350.0, 25400.0] and chain[0]["future"] is None
+    assert chain[1]["future"]["token"] == 58875
+
+    hit, _ = server.find_contract("NIFTY", "2", "2026-12-15", "PE", 25350, today=today, rows=rows)
+    assert hit and hit["Token"] == "47805"
+    hit, nearby = server.find_contract("NIFTY", "2", "2026-12-15", "CE", 25375, today=today, rows=rows)
+    assert hit is None and nearby == [25350.0, 25400.0], nearby
+    assert server.find_contract("NIFTY", "1", "", "FUT", today=today, rows=rows)[0]["Token"] == "58875"
+    assert server.find_contract("SENSEX", "3", "2026-12-17", "CE", 81000, today=today, rows=rows)[0]["Token"] == "70001"
+    assert server.find_contract("USDINR", "13", "2026-12-29", "PE", 92.5, today=today, rows=rows)[0]["Token"] == "1584"
+    gold_ce = server.contract_result(server.find_contract("GOLD", "5", "2026-12-23", "CE", 130000, today=today, rows=rows)[0])
+    assert gold_ce["lot"] == 100 and gold_ce["strike"] == 130000.0 and gold_ce["option_type"] == "CE", gold_ce
+
+    class FakeMaster:
+        is_loaded = True
+        all_rows = rows
+    real_date = datetime.date
+
+    class FrozenDate(real_date):
+        @classmethod
+        def today(cls):
+            return today
+    client = app.test_client()
+    saved = server.scrip_master
+    datetime.date = FrozenDate
+    try:
+        server.scrip_master = FakeMaster()
+        r = client.get('/api/scrip/chain?symbol=NIFTY%2050&segment=1')
+        assert r.status_code == 200 and r.get_json()["symbol"] == "NIFTY", r.get_data(as_text=True)
+        r = client.get('/api/scrip/contract?symbol=NIFTY&segment=2&type=CE&expiry=2026-12-15&strike=25350')
+        assert r.status_code == 200 and r.get_json()["result"]["token"] == 47804, r.get_data(as_text=True)
+        r = client.get('/api/scrip/contract?symbol=NIFTY&segment=2&type=CE&expiry=2026-12-15&strike=25375')
+        assert r.status_code == 404 and r.get_json()["nearby_strikes"] == [25350.0, 25400.0]
+        r = client.get('/api/scrip/contract?symbol=NIFTY&segment=2&type=CE&expiry=2026-12-15')
+        assert r.status_code == 400, "a CE without a strike must be rejected"
+        r = client.get('/api/scrip/chain?symbol=NIFTY&segment=1')
+        assert r.status_code == 200, "cash segment 1 must map to NSE F&O"
+        r = client.get('/api/scrip/chain?symbol=TCS&segment=2')
+        assert r.status_code == 404
+    finally:
+        datetime.date = real_date
+        server.scrip_master = saved
+
+    with open(os.path.join(ROOT, INDEX_FILE), "r", encoding="utf-8") as f:
+        html = f.read()
+    for needle in ('id="apiStrike"', 'id="apiExpiry"', 'id="apiInstrument"', 'value="carry"', "cash_delivery"):
+        assert needle in html, f"{needle} missing from the page"
+    print("PASS: strike price + expiry + CE/PE resolve to the right token in every derivatives segment.")
+
 if __name__ == "__main__":
     audit_html_dom()
     audit_simulation_algorithms()
@@ -512,6 +607,7 @@ if __name__ == "__main__":
     audit_tax_and_cost_models()
     audit_multi_target_simultaneous_fill()
     audit_mcx_contract_resolution()
+    audit_strike_price_lookup()
     print("\n==================================================")
     print("🎉 DEEP SYSTEM AUDIT COMPLETE — ALL CHECKS PASSED!")
     print("==================================================")

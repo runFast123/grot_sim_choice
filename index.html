@@ -297,15 +297,34 @@
               <option value="1" selected>NSE Cash / Index</option>
               <option value="2">NSE F&amp;O</option>
               <option value="3">BSE Cash / Index</option>
+              <option value="4">BSE F&amp;O</option>
               <option value="5">MCX</option>
+              <option value="13">NSE Currency</option>
             </select>
           </div>
           <div>
-            <label for="apiToken">Scrip token</label>
-            <input id="apiToken" type="number" value="26000" title="Choice instrument token">
+            <label for="apiInstrument">Instrument</label>
+            <select id="apiInstrument">
+              <option value="CASH" selected>Cash / Index</option>
+              <option value="FUT">Future</option>
+              <option value="CE">Call (CE)</option>
+              <option value="PE">Put (PE)</option>
+            </select>
           </div>
         </div>
-        <div class="note" id="symbolNote">Use a preset unless you already know the Choice token. NIFTY is 26000, BANKNIFTY is 26009. GOLD / SILVER pick the nearest MCX futures expiry.</div>
+        <div class="row" id="contractRow" style="display:none">
+          <div>
+            <label for="apiExpiry">Expiry</label>
+            <select id="apiExpiry"><option value="">Pick a symbol first</option></select>
+          </div>
+          <div id="strikeWrap">
+            <label for="apiStrike">Strike price</label>
+            <input id="apiStrike" type="number" min="0" step="any" placeholder="e.g. 25350" list="apiStrikeList" autocomplete="off">
+            <datalist id="apiStrikeList"></datalist>
+          </div>
+        </div>
+        <input id="apiToken" type="hidden" value="26000">
+        <div class="note" id="symbolNote">Pick a symbol, then the segment. For F&amp;O, MCX and currency choose Future / Call / Put, the expiry and the strike price — the contract is looked up for you.</div>
         <div class="row">
           <div>
             <label for="apiResolution">Timeframe</label>
@@ -353,7 +372,9 @@
           <option value="date">Selected date only (Full day)</option>
           <option value="onward">Selected date onward (Multi-day)</option>
           <option value="time">Same time on all dates</option>
+          <option value="carry">Delivery carry forward (Multi-day, no intraday square-off)</option>
         </select>
+        <div class="note" id="carryNote" style="display:none">Open positions are not squared off at day end: they carry to the next trading day (CNC delivery for cash, NRML for F&amp;O / MCX). Overnight cash trades are charged at delivery rates. Short positions in cash are still squared off each day, because they cannot be held overnight. Positions still open at the last bar stay open and count as unrealised P&amp;L.</div>
         <label for="tradeDate">Trading date</label>
         <select id="tradeDate" disabled><option>Fetch candles first</option></select>
       </div>
@@ -376,6 +397,7 @@
         <option value="fo_futures" selected>Indian F&amp;O Futures (NSE 2024)</option>
         <option value="fo_options">Indian F&amp;O Options (NSE 2024)</option>
         <option value="cash_intra">Indian Cash Intraday (NSE)</option>
+        <option value="cash_delivery">Indian Cash Delivery (NSE)</option>
         <option value="mcx_futures">MCX Commodity Futures (Gold / Silver)</option>
         <option value="flat_custom">Custom Flat ₹ per Trade</option>
         <option value="zero">Zero Brokerage &amp; Taxes</option>
@@ -782,10 +804,11 @@
         });
         const data = await res.json();
         if(data.results && data.results.length) {
-          symbolList.innerHTML = data.results.map(r => `
-            <div class="autocomplete-item" onclick="selectSymbol('${r.symbol}', ${r.segment_id}, ${r.token}, ${r.lot||1})">
-              <span><strong>${r.symbol}</strong> - ${r.name || r.symbol}</span>
-              <span class="badge">${r.exchange || 'NSE'} (Seg: ${r.segment_id})</span>
+          lastSearchResults = data.results;
+          symbolList.innerHTML = data.results.map((r, i) => `
+            <div class="autocomplete-item" onclick="pickSearchResult(${i})">
+              <span><strong>${escapeHtml(r.symbol)}</strong> - ${escapeHtml(r.name || r.symbol)}</span>
+              <span class="badge">${escapeHtml(r.exchange || 'NSE')} (Seg: ${r.segment_id})</span>
             </div>
           `).join('');
           symbolList.style.display = 'block';
@@ -816,10 +839,207 @@
     }
   }
 
+  // ---- Contract picker: strike price instead of a raw Choice token ----------
+  // Cash segments (1 NSE, 3 BSE) trade the symbol itself; the derivatives
+  // segments need Future / CE / PE + expiry (+ strike), which the server
+  // resolves to a token from Choice's live contract list.
+  const CASH_SEGMENTS = new Set([1, 3]);
+  const DERIVATIVE_FOR_CASH = { 1: 2, 3: 4 };
+  let lastSearchResults = [];
+  let chainState = null;          // { key, symbol, segment, expiries: [{expiry, future, strikes}] }
+  let contractInfo = null;        // resolved derivative contract, or null
+  let cashPickLabel = symbolInput.value;   // symbol text the current cash token belongs to
+  let contractSeq = 0;            // drops out-of-order lookup responses
+
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  }
+  function segmentValue() { return +$('apiSegment').value; }
+  function isDerivativeSegment(seg = segmentValue()) { return !CASH_SEGMENTS.has(+seg); }
+  function setNote(text) { const n = $('symbolNote'); if (n) n.textContent = text; }
+  function fmtStrike(v) { return Number.isFinite(+v) ? String(+(+v).toFixed(4)) : ''; }
+  function expiryLabel(iso) {
+    const d = parseDate(iso);
+    return d ? d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit' }).toUpperCase() : iso;
+  }
+
+  function syncContractUI() {
+    const deriv = isDerivativeSegment();
+    const inst = $('apiInstrument');
+    [...inst.options].forEach(o => { o.disabled = deriv ? o.value === 'CASH' : o.value !== 'CASH'; });
+    if (deriv && inst.value === 'CASH') inst.value = 'FUT';
+    if (!deriv) inst.value = 'CASH';
+    $('contractRow').style.display = inst.value === 'CASH' ? 'none' : '';
+    $('strikeWrap').style.display = (inst.value === 'CE' || inst.value === 'PE') ? '' : 'none';
+  }
+
+  // Options, futures and MCX carry different statutory costs. Follow the
+  // instrument only while the cost model still holds one of these automatic
+  // defaults, so a user's own choice (cash, flat, zero) is never overwritten.
+  const AUTO_COST_MODELS = new Set(['fo_futures', 'fo_options', 'mcx_futures']);
+  function syncCostModelToInstrument() {
+    const cm = $('costModel');
+    if (!cm || !AUTO_COST_MODELS.has(cm.value)) return;
+    const inst = $('apiInstrument').value, seg = segmentValue();
+    cm.value = seg === 5 ? 'mcx_futures' : (inst === 'CE' || inst === 'PE') ? 'fo_options' : 'fo_futures';
+    updateCostUI();
+  }
+
+  function fillStrikeList() {
+    const exp = chainState && chainState.expiries.find(e => e.expiry === $('apiExpiry').value);
+    $('apiStrikeList').innerHTML = exp ? exp.strikes.map(s => `<option value="${fmtStrike(s)}">`).join('') : '';
+  }
+
+  async function loadChain(preferExpiry) {
+    const seg = segmentValue();
+    if (!isDerivativeSegment(seg)) return false;
+    const symbol = symbolInput.value.trim();
+    if (!symbol) { setNote('Type or pick a symbol first.'); return false; }
+    const key = `${symbol}|${seg}`;
+    const fresh = !chainState || chainState.key !== key;
+    if (fresh) {
+      const seq = ++contractSeq;
+      setNote(`Loading ${symbol} contracts…`);
+      $('apiExpiry').innerHTML = '<option value="">Loading…</option>';
+      try {
+        const res = await fetch(`/api/scrip/chain?symbol=${encodeURIComponent(symbol)}&segment=${seg}`);
+        const data = await res.json();
+        if (seq !== contractSeq) return false;
+        if (data.status !== 'success') throw new Error(data.message || 'Contract lookup failed');
+        chainState = { key, symbol: data.symbol, segment: seg, expiries: data.expiries };
+      } catch (e) {
+        if (seq === contractSeq) {
+          chainState = null;
+          contractInfo = null;
+          $('apiExpiry').innerHTML = '<option value="">No contracts</option>';
+          $('apiStrikeList').innerHTML = '';
+          setNote(`${symbol}: ${e.message}`);
+        }
+        return false;
+      }
+    }
+    const inst = $('apiInstrument').value;
+    const usable = chainState.expiries.filter(e => inst === 'FUT' ? e.future : e.strikes.length);
+    const keep = preferExpiry || $('apiExpiry').value;
+    $('apiExpiry').innerHTML = usable.length
+      ? usable.map(e => `<option value="${e.expiry}">${expiryLabel(e.expiry)}${e.future && inst === 'FUT' ? '' : ` · ${e.strikes.length} strikes`}</option>`).join('')
+      : '<option value="">None listed</option>';
+    if (usable.some(e => e.expiry === keep)) $('apiExpiry').value = keep;
+    fillStrikeList();
+    // A strike typed for the previous symbol means nothing for this one.
+    if (fresh && $('apiStrike').value) {
+      const exp = chainState.expiries.find(e => e.expiry === $('apiExpiry').value);
+      if (!exp || !exp.strikes.some(s => Math.abs(s - +$('apiStrike').value) < 1e-6)) $('apiStrike').value = '';
+    }
+    if (!usable.length) {
+      contractInfo = null;
+      setNote(`${chainState.symbol}: no live ${inst === 'FUT' ? 'futures' : 'options'} in this segment.`);
+      return false;
+    }
+    return true;
+  }
+
+  // Resolve the picked expiry / type / strike to a token. Returns true when
+  // apiToken now holds the contract shown in the note.
+  async function resolveContract() {
+    const seg = segmentValue(), inst = $('apiInstrument').value, expiry = $('apiExpiry').value;
+    if (!isDerivativeSegment(seg) || inst === 'CASH') return true;
+    if (!chainState) { const ok = await loadChain(); if (!ok) return false; }
+    const strikeRaw = $('apiStrike').value.trim();
+    if ((inst === 'CE' || inst === 'PE') && !(+strikeRaw > 0)) {
+      contractInfo = null;
+      setNote(`Enter a strike price for the ${chainState.symbol} ${inst}.`);
+      return false;
+    }
+    const seq = ++contractSeq;
+    const q = new URLSearchParams({ symbol: chainState.symbol, segment: seg, type: inst, expiry });
+    if (inst !== 'FUT') q.set('strike', strikeRaw);
+    try {
+      const res = await fetch(`/api/scrip/contract?${q}`);
+      const data = await res.json();
+      if (seq !== contractSeq) return false;
+      if (data.status !== 'success') throw new Error(data.message || 'Contract not found');
+      const r = data.result;
+      contractInfo = r;
+      $('apiToken').value = r.token;
+      if (r.lot && (r.lot > 1 || seg === 5)) { $('perTradeQty').value = r.lot; updateQtyHint(); }
+      const what = inst === 'FUT' ? 'FUT' : `${fmtStrike(r.strike)} ${r.option_type}`;
+      setNote(`${r.symbol} ${expiryLabel(r.expiry)} ${what} · token ${r.token} · ${r.exchange} · lot ${r.lot}`);
+      return true;
+    } catch (e) {
+      if (seq === contractSeq) { contractInfo = null; setNote(e.message); }
+      return false;
+    }
+  }
+
+  // Before a fetch: make sure apiToken matches what the form shows.
+  async function ensureContract() {
+    const seg = segmentValue();
+    if (isDerivativeSegment(seg)) return resolveContract();
+    const typed = symbolInput.value.trim();
+    if (!typed || typed === cashPickLabel) return true;
+    try {
+      const res = await fetch(`/api/scrip/search?query=${encodeURIComponent(typed)}&segment=${seg}`);
+      const data = await res.json();
+      const up = typed.toUpperCase();
+      const hit = (data.results || []).find(r => +r.segment_id === seg && (r.symbol.toUpperCase() === up || (r.name || '').toUpperCase() === up || String(r.token) === typed));
+      if (!hit) { setNote(`${typed}: not found in this segment. Pick it from the list.`); return false; }
+      $('apiToken').value = hit.token;
+      cashPickLabel = typed;
+      setNote(`${hit.symbol} · ${hit.name || ''} · token ${hit.token}`);
+      return true;
+    } catch (e) {
+      setNote(`${typed}: ${e.message}`);
+      return false;
+    }
+  }
+
+  async function onContractInputsChanged(reloadChain) {
+    contractInfo = null;
+    syncContractUI();
+    syncCostModelToInstrument();
+    if (!isDerivativeSegment()) { setNote('Cash / index: the token comes from the symbol you pick.'); return; }
+    if (reloadChain) chainState = null;
+    if (await loadChain()) await resolveContract();
+  }
+
+  $('apiSegment').addEventListener('change', () => { applyMarketDefaults(segmentValue()); onContractInputsChanged(true); });
+  $('apiInstrument').addEventListener('change', () => onContractInputsChanged(false));
+  $('apiExpiry').addEventListener('change', () => { fillStrikeList(); contractInfo = null; resolveContract(); });
+  $('apiStrike').addEventListener('change', () => { contractInfo = null; resolveContract(); });
+  symbolInput.addEventListener('change', () => { chainState = null; contractInfo = null; if (isDerivativeSegment()) onContractInputsChanged(true); });
+  syncContractUI();
+
+  // Autocomplete pick: an option or future row fills the picker; a cash row
+  // goes through selectSymbol as before.
+  window.pickSearchResult = async (i) => {
+    const r = lastSearchResults[i];
+    if (!r) return;
+    symbolList.style.display = 'none';
+    if (CASH_SEGMENTS.has(+r.segment_id) || !r.expiry) {
+      window.selectSymbol(r.symbol, r.segment_id, r.token, r.lot);
+      return;
+    }
+    symbolInput.value = r.symbol;
+    $('apiSegment').value = r.segment_id;
+    applyMarketDefaults(r.segment_id);
+    $('apiInstrument').value = r.option_type || 'FUT';
+    syncContractUI();
+    syncCostModelToInstrument();
+    chainState = null;
+    $('apiStrike').value = r.strike ? fmtStrike(r.strike) : '';
+    if (await loadChain(r.expiry)) await resolveContract();
+    updateFlow();
+  };
+
   window.selectSymbol = (sym, seg, tok, lot) => {
     symbolInput.value = sym;
+    cashPickLabel = sym;
+    chainState = null;
+    contractInfo = null;
     $('apiSegment').value = seg;
     $('apiToken').value = tok;
+    syncContractUI();
     // An MCX multiplier of 1 (GOLDTEN, SILVERMIC) is real and must replace
     // whatever a previous pick left behind.
     if(lot && (lot > 1 || +seg === 5)) {
@@ -827,6 +1047,7 @@
       updateQtyHint();
     }
     applyMarketDefaults(seg);
+    syncCostModelToInstrument();
     document.querySelectorAll('#presetChips .chip').forEach(chip => {
       const label = chip.textContent.trim();
       chip.classList.toggle('active', label === String(sym).split(' ')[0] || label === String(sym));
@@ -846,7 +1067,12 @@
       if (data.status !== 'success') throw new Error(data.message || 'Contract lookup failed');
       const r = data.result;
       window.selectSymbol(r.symbol, r.segment_id, r.token, r.lot);
-      symbolInput.value = `${r.symbol} FUT ${r.expiry}`;
+      symbolInput.value = r.symbol;
+      // Fill the picker so the user can switch to another expiry or to options
+      $('apiInstrument').value = 'FUT';
+      syncContractUI();
+      contractInfo = r;
+      loadChain(r.expiry).then(() => { if (contractInfo === r) $('apiExpiry').value = r.expiry; });
       if (note) note.textContent = `${r.symbol} futures · expiry ${r.expiry} · token ${r.token} · ₹${r.lot} P&L per ₹1 move per lot. Prices are per ${r.symbol.startsWith('SILVER') ? 'kg' : '10 g'}.`;
     } catch (e) {
       if (note) note.textContent = `${name}: ${e.message}`;
@@ -914,6 +1140,15 @@
 
     const btn = $('fetchApiBtn');
     btn.disabled = true;
+    btn.textContent = 'Finding contract...';
+    // The token is looked up from symbol / segment / expiry / strike; stop here
+    // rather than fetch candles for a stale or missing contract.
+    if (!(await ensureContract())) {
+      $('appStatus').textContent = 'Contract not found · ' + ($('symbolNote').textContent || 'check symbol, expiry and strike');
+      btn.disabled = false;
+      btn.textContent = 'Fetch candles';
+      return;
+    }
     btn.textContent = 'Fetching candles...';
     $('appStatus').textContent = 'Contacting Choice OpenAPI...';
 
@@ -980,7 +1215,10 @@
       $('tradeDate').disabled = false;
       setSelectionUI();
 
-      $('appStatus').textContent = `Loaded ${allBars.length.toLocaleString()} candles · ${dates.length} dates · ${symbolInput.value}`;
+      const loadedLabel = contractInfo
+        ? `${contractInfo.symbol} ${expiryLabel(contractInfo.expiry)} ${contractInfo.option_type ? fmtStrike(contractInfo.strike) + ' ' + contractInfo.option_type : 'FUT'}`
+        : symbolInput.value;
+      $('appStatus').textContent = `Loaded ${allBars.length.toLocaleString()} candles · ${dates.length} dates · ${loadedLabel}`;
       updateFlow();
       setReplayHint('Candles loaded. Preparing replay…', false);
       
@@ -1021,7 +1259,8 @@
     }
   });
 
-  function setSelectionUI(){const m=$('selectionMode').value;$('tradeDate').disabled=!allBars.length||m==='time';$('startTime').disabled=m==='date'||m==='onward';$('endTime').disabled=m==='date'||m==='onward';}
+  function setSelectionUI(){const m=$('selectionMode').value,multi=m==='date'||m==='onward'||m==='carry';$('tradeDate').disabled=!allBars.length||m==='time';$('startTime').disabled=multi;$('endTime').disabled=multi;if($('carryNote'))$('carryNote').style.display=m==='carry'?'':'none';}
+  setSelectionUI();
   
   $('selectionMode').addEventListener('change', () => { setSelectionUI(); if(allBars.length) prepare(); });
   $('tradeDate').addEventListener('change', () => { if(allBars.length) prepare(); });
@@ -1064,7 +1303,8 @@
     if (!hint) return;
     if (m === 'fo_futures') hint.textContent = 'Indian F&O Futures: ₹20/ord + STT 0.02% (sell) + Txn 0.00173% + GST 18% + Stamp 0.002%';
     else if (m === 'fo_options') hint.textContent = 'Indian F&O Options: ₹20/ord + STT 0.1% (sell premium) + Txn 0.035% + GST 18% + Stamp 0.003%';
-    else if (m === 'cash_intra') hint.textContent = 'NSE Cash Intraday: ₹20/ord max + STT 0.025% (sell) + Txn 0.00297% + GST 18% + Stamp 0.003%';
+    else if (m === 'cash_intra') hint.textContent = 'NSE Cash Intraday: ₹20/ord max + STT 0.025% (sell) + Txn 0.00297% + GST 18% + Stamp 0.003%. Trades carried overnight are charged at delivery rates.';
+    else if (m === 'cash_delivery') hint.textContent = 'NSE Cash Delivery: ₹/ord brokerage + STT 0.1% (buy & sell) + Txn 0.00297% + GST 18% + Stamp 0.015% (buy)';
     else if (m === 'mcx_futures') hint.textContent = 'MCX Futures (non-agri): ₹20/ord + CTT 0.01% (sell) + Txn 0.0021% + GST 18% + Stamp 0.002%';
     else if (m === 'flat_custom') hint.textContent = 'Custom fixed ₹ amount deducted per round-trip completed trade.';
     else if (m === 'zero') hint.textContent = 'Zero brokerage and zero statutory taxes (Gross = Net).';
@@ -1074,8 +1314,11 @@
   if ($('costs')) $('costs').addEventListener('input', () => { if(prepared) prepare(); });
   updateCostUI();
 
-  function calculateTradeCost(side, entry, exit, qty, c){
-    const model = c.costModel || 'fo_futures';
+  // overnight: the trade was entered on an earlier day (delivery carry
+  // forward). A cash intraday trade held overnight is a delivery trade.
+  function calculateTradeCost(side, entry, exit, qty, c, overnight){
+    let model = c.costModel || 'fo_futures';
+    if (overnight && model === 'cash_intra') model = 'cash_delivery';
     if (model === 'zero') return 0;
     if (model === 'flat_custom') return Math.max(0, c.cost || 0);
 
@@ -1094,12 +1337,13 @@
     if (model === 'fo_futures') stt = turnoverSell * 0.0002;
     else if (model === 'fo_options') stt = turnoverSell * 0.001;
     else if (model === 'cash_intra') stt = turnoverSell * 0.00025;
+    else if (model === 'cash_delivery') stt = totalTurnover * 0.001; // 0.1% on both buy and sell
     else if (model === 'mcx_futures') stt = turnoverSell * 0.0001; // CTT on non-agri commodity futures
 
     let txn = 0;
     if (model === 'fo_futures') txn = totalTurnover * 0.0000173;
     else if (model === 'fo_options') txn = totalTurnover * 0.00035;
-    else if (model === 'cash_intra') txn = totalTurnover * 0.0000297;
+    else if (model === 'cash_intra' || model === 'cash_delivery') txn = totalTurnover * 0.0000297;
     else if (model === 'mcx_futures') txn = totalTurnover * 0.000021;
 
     const sebi = totalTurnover * 0.000001;
@@ -1108,6 +1352,7 @@
     let stamp = 0;
     if (model === 'fo_futures' || model === 'mcx_futures') stamp = turnoverBuy * 0.00002;
     else if (model === 'fo_options' || model === 'cash_intra') stamp = turnoverBuy * 0.00003;
+    else if (model === 'cash_delivery') stamp = turnoverBuy * 0.00015;
 
     const total = brokerage + stt + txn + sebi + gst + stamp;
     return Number(total.toFixed(2));
@@ -1259,7 +1504,7 @@
     sessionBars = allBars.filter(b => {
       const d = dateKey(b.dt), t = timeKey(b.dt);
       if (c.selection === 'date') return d === day;
-      if (c.selection === 'onward') return d >= day;
+      if (c.selection === 'onward' || c.selection === 'carry') return d >= day;
       if (c.selection === 'time') return t >= c.start && t <= c.end;
       return d === day && t >= c.start && t <= c.end;
     });
@@ -1333,9 +1578,10 @@
 
   function closeOne(p,price,b,reason,c){
     const gross=(price-p.entry)*(p.side==='buy'?1:-1)*p.qty;
-    const costVal=calculateTradeCost(p.side,p.entry,price,p.qty,c);
+    const overnight=dateKey(p.entryTime)!==dateKey(b.dt);
+    const costVal=calculateTradeCost(p.side,p.entry,price,p.qty,c,overnight);
     const net=gross-costVal;
-    trades.push({...p,exit:price,exitTime:b.dt,gross,net,cost:costVal,reason});
+    trades.push({...p,exit:price,exitTime:b.dt,gross,net,cost:costVal,reason:overnight?`${reason} · CARRIED`:reason,overnight});
     positions=positions.filter(x=>x!==p);
   }
 
@@ -1391,15 +1637,26 @@
     }
   }
 
+  // Cash shorts cannot be held overnight (no delivery to give), so carry
+  // forward still squares them off at day end.
+  function canCarry(c){return c.selection==='carry'&&!(c.dir==='short'&&(c.costModel==='cash_intra'||c.costModel==='cash_delivery'));}
+
   function step(){
     if(!prepared||idx>=sessionBars.length){stop();return;}
     const c=config(),b=sessionBars[idx],newDay=idx===0||dateKey(sessionBars[idx-1].dt)!==dateKey(b.dt);
     if(idx===0||newDay){
-      anchorPrice=c.source==='market'?b.c:c.startPrice;
-      resetLadder();
+      // Positions carried from yesterday keep their ladder: re-anchoring at
+      // today's open would add a fresh entry on top of the carried book.
+      const carrying=idx>0&&positions.length>0;
+      if(!carrying){
+        anchorPrice=c.source==='market'?b.c:c.startPrice;
+        resetLadder();
+      }
       if(idx>0){
         strategyStopped=false;
-        sessionStartRealised=realisedNet();
+        // Daily max-profit/loss counts today's move only, so carried positions
+        // start the day at yesterday's closing value.
+        sessionStartRealised=realisedNet()+(carrying?openPnl(sessionBars[idx-1].c):0);
       }
     }
     const blocked=processTargets(b,c),
@@ -1419,7 +1676,11 @@
       $('appStatus').textContent='MAX LOSS · Session stopped';
     }
     
-    if(lastBar||intradayDayEnd||selectedTimeEnd){
+    if(c.selection==='carry'&&(lastBar||intradayDayEnd)){
+      // Delivery carry forward: hold the book overnight instead of squaring off.
+      if(!canCarry(c)&&positions.length)closeAll(b,lastBar?'FINAL EXIT':'TIME EXIT (cash short)',c);
+      else if(positions.length)$('appStatus').textContent=`${lastBar?'END':'DAY END'} · ${netQty()} qty carried forward (delivery)`;
+    }else if(lastBar||intradayDayEnd||selectedTimeEnd){
       if(positions.length)closeAll(b,lastBar?'FINAL EXIT':'TIME EXIT',c);
     }else if(!strategyStopped && !tradingPaused){
       processEntries(b,c,blocked);
@@ -1430,7 +1691,9 @@
     idx++;
     if(idx>=sessionBars.length){
       stop();
-      $('appStatus').textContent='Simulation completed all bars';
+      $('appStatus').textContent=positions.length
+        ?`Simulation completed · ${positions.length} position${positions.length===1?'':'s'} (${netQty()} qty) carried forward, open P&L ${money(openPnl(b.c))}`
+        :'Simulation completed all bars';
     }
   }
   
@@ -2041,7 +2304,7 @@
         <td>${p.qty}</td>
         <td><strong>${money(runningCap)}</strong> <small style="color:var(--text-dim)">(${money(legCap)})</small></td>
         <td class="${live >= 0 ? 'green' : 'red'}">${money(live)}</td>
-        <td class="yellow">OPEN</td>
+        <td class="yellow">${dateKey(p.entryTime) !== dateKey(b.dt) ? 'CARRIED' : 'OPEN'}</td>
       </tr>`;
     }).join('');
   }

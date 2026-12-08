@@ -152,6 +152,131 @@ def nearest_future(symbol, segment=MCX_SEGMENT, today=None, rows=None):
             best, best_expiry = row, expiry
     return best
 
+# Cash segments and the derivatives segment that trades their underlyings.
+# A user who picks NIFTY on NSE Cash and then asks for a CE gets NSE F&O.
+DERIVATIVE_SEGMENT_FOR = {"1": "2", "3": "4"}
+DERIVATIVE_SEGMENTS = {"2", "4", "5", "13"}
+# Index names as the cash segment spells them -> the derivatives symbol
+INDEX_ALIASES = {
+    "NIFTY 50": "NIFTY", "NIFTY50": "NIFTY",
+    "NIFTY BANK": "BANKNIFTY", "BANK NIFTY": "BANKNIFTY",
+    "NIFTY FIN SERVICE": "FINNIFTY", "NIFTY FINANCIAL SERVICES": "FINNIFTY",
+    "NIFTY MIDCAP SELECT": "MIDCPNIFTY", "NIFTY MID SELECT": "MIDCPNIFTY",
+    "NIFTY NEXT 50": "NIFTYNXT50", "BSE SENSEX": "SENSEX", "S&P BSE SENSEX": "SENSEX",
+}
+
+def strike_of(row):
+    """StrikePrice is stored in paise-like units: divide by PriceDivisor."""
+    try:
+        raw = float(row.get("StrikePrice") or -1)
+        divisor = float(row.get("PriceDivisor") or 1) or 1.0
+    except (TypeError, ValueError):
+        return None
+    if raw <= 0:
+        return None
+    return round(raw / divisor, 4)
+
+def option_type_of(row):
+    value = str(row.get("OptionType") or "").strip().upper()
+    return value if value in ("CE", "PE") else ""
+
+def contract_result(row):
+    """scrip_row_to_result plus the option fields the strike picker needs."""
+    result = scrip_row_to_result(row)
+    result["option_type"] = option_type_of(row)
+    result["strike"] = strike_of(row)
+    return result
+
+def derivative_segment(segment):
+    segment = str(segment or "").strip()
+    return DERIVATIVE_SEGMENT_FOR.get(segment, segment)
+
+def contract_rows(symbol, segment, today=None, rows=None):
+    """
+    Live futures/options rows for an underlying in a derivatives segment.
+    Accepts the names the cash segment uses ("NIFTY 50", "GOLD FUT 2026-12-04")
+    and returns (resolved_symbol, rows). Expired contracts are left out.
+    """
+    today = today or datetime.date.today()
+    rows = rows if rows is not None else getattr(scrip_master, "all_rows", [])
+    segment = derivative_segment(segment)
+    raw = re.sub(r"\s+", " ", str(symbol or "").strip().upper())
+    candidates = []
+    for cand in (INDEX_ALIASES.get(raw), raw, raw.split(" ")[0] if raw else ""):
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    by_symbol = {cand: [] for cand in candidates}
+    for row in rows:
+        if str(row.get("Segment", "")).strip() != segment:
+            continue
+        sym = str(row.get("Symbol", "")).strip().upper()
+        if sym not in by_symbol:
+            continue
+        instrument = str(row.get("Instrument", "")).strip().upper()
+        if not (instrument.startswith("FUT") or instrument in OPTION_INSTRUMENTS):
+            continue
+        expiry = parse_expiry(row.get("Expiry"))
+        if not expiry or expiry < today:
+            continue
+        by_symbol[sym].append(row)
+    for cand in candidates:
+        if by_symbol[cand]:
+            return cand, by_symbol[cand]
+    return (candidates[0] if candidates else ""), []
+
+def build_chain(symbol, segment, today=None, rows=None):
+    """Expiries (nearest first) with the future's token and the listed strikes."""
+    resolved, found = contract_rows(symbol, segment, today=today, rows=rows)
+    expiries = {}
+    for row in found:
+        expiry = parse_expiry(row.get("Expiry"))
+        entry = expiries.setdefault(expiry, {"expiry": expiry.isoformat(), "future": None, "strikes": set()})
+        instrument = str(row.get("Instrument", "")).strip().upper()
+        if instrument.startswith("FUT"):
+            entry["future"] = contract_result(row)
+        else:
+            strike = strike_of(row)
+            if strike is not None and option_type_of(row):
+                entry["strikes"].add(strike)
+    chain = []
+    for expiry in sorted(expiries):
+        entry = expiries[expiry]
+        entry["strikes"] = sorted(entry["strikes"])
+        chain.append(entry)
+    return resolved, chain
+
+def find_contract(symbol, segment, expiry, kind, strike=None, today=None, rows=None):
+    """
+    The live contract for symbol/expiry and kind FUT, CE or PE (+ strike).
+    Returns (row, nearby_strikes): nearby_strikes lists the closest listed
+    strikes when the requested one does not exist.
+    """
+    kind = str(kind or "").strip().upper()
+    want_expiry = None
+    if expiry:
+        try:
+            want_expiry = datetime.date.fromisoformat(str(expiry).strip())
+        except ValueError:
+            want_expiry = parse_expiry(expiry)
+    _, found = contract_rows(symbol, segment, today=today, rows=rows)
+    if want_expiry:
+        found = [r for r in found if parse_expiry(r.get("Expiry")) == want_expiry]
+    else:
+        found = sorted(found, key=lambda r: parse_expiry(r.get("Expiry")))
+    if kind == "FUT":
+        for row in found:
+            if str(row.get("Instrument", "")).strip().upper().startswith("FUT"):
+                return row, []
+        return None, []
+    options = [r for r in found if option_type_of(r) == kind and strike_of(r) is not None]
+    if strike is None or not options:
+        return None, []
+    for row in options:
+        if abs(strike_of(row) - float(strike)) < 1e-6:
+            return row, []
+    listed = sorted({strike_of(r) for r in options}, key=lambda s: abs(s - float(strike)))
+    return None, sorted(listed[:6])
+
 def encode_mobile(mobile_no: str) -> str:
     return base64.b64encode(str(mobile_no).strip().encode('utf-8')).decode('utf-8')
 
@@ -904,7 +1029,7 @@ def search_scrip():
 
         for *_, row in scored[:30]:
             try:
-                results.append(scrip_row_to_result(row))
+                results.append(contract_result(row))
             except Exception:
                 continue
 
@@ -942,6 +1067,73 @@ def resolve_scrip():
     if not row:
         return jsonify({"status": "error", "message": f"No live MCX futures contract found for {symbol}."}), 404
     return jsonify({"status": "success", "result": scrip_row_to_result(row)})
+
+def _master_loading_response():
+    return jsonify({
+        "status": "error",
+        "loading": True,
+        "message": "Choice contract list is still downloading (about 22 MB). Try again in a minute."
+    }), 503
+
+@app.route("/api/scrip/chain", methods=["GET"])
+def scrip_chain():
+    """
+    Live expiries for an underlying in a derivatives segment, each with its
+    future (if listed) and the strikes that have CE/PE contracts. The strike
+    picker fills its Expiry and Strike lists from this.
+    """
+    symbol = request.args.get("symbol", "").strip()
+    segment = derivative_segment(request.args.get("segment", "2"))
+    if not symbol:
+        return jsonify({"status": "error", "message": "symbol is required"}), 400
+    if segment not in DERIVATIVE_SEGMENTS:
+        return jsonify({"status": "error", "message": f"Segment {segment} has no futures or options."}), 400
+    if not getattr(scrip_master, "is_loaded", False):
+        return _master_loading_response()
+    resolved, chain = build_chain(symbol, segment)
+    if not chain:
+        return jsonify({
+            "status": "error",
+            "message": f"No live futures or options for {symbol.upper()} in segment {segment}. "
+                       "Choice's contract list only holds contracts that have not expired."
+        }), 404
+    return jsonify({"status": "success", "symbol": resolved, "segment_id": int(segment), "expiries": chain})
+
+@app.route("/api/scrip/contract", methods=["GET"])
+def scrip_contract():
+    """
+    Resolve symbol + segment + expiry + kind (FUT / CE / PE) + strike to the
+    Choice token, so the user enters a strike price instead of a token.
+    """
+    symbol = request.args.get("symbol", "").strip()
+    segment = derivative_segment(request.args.get("segment", "2"))
+    kind = request.args.get("type", "FUT").strip().upper()
+    expiry = request.args.get("expiry", "").strip()
+    strike_raw = request.args.get("strike", "").strip()
+    if not symbol:
+        return jsonify({"status": "error", "message": "symbol is required"}), 400
+    if kind not in ("FUT", "CE", "PE"):
+        return jsonify({"status": "error", "message": "type must be FUT, CE or PE"}), 400
+    if segment not in DERIVATIVE_SEGMENTS:
+        return jsonify({"status": "error", "message": f"Segment {segment} has no futures or options."}), 400
+    strike = None
+    if kind in ("CE", "PE"):
+        try:
+            strike = float(strike_raw)
+        except ValueError:
+            return jsonify({"status": "error", "message": "Enter a strike price for CE / PE."}), 400
+        if strike <= 0:
+            return jsonify({"status": "error", "message": "Strike price must be above zero."}), 400
+    if not getattr(scrip_master, "is_loaded", False):
+        return _master_loading_response()
+    row, nearby = find_contract(symbol, segment, expiry, kind, strike)
+    if not row:
+        label = f"{symbol.upper()} {expiry or ''} {'' if kind == 'FUT' else f'{strike:g} '}{kind}".replace("  ", " ")
+        message = f"No live contract for {label.strip()}."
+        if nearby:
+            message += " Listed strikes nearby: " + ", ".join(f"{s:g}" for s in nearby)
+        return jsonify({"status": "error", "message": message, "nearby_strikes": nearby}), 404
+    return jsonify({"status": "success", "result": contract_result(row)})
 
 def parse_date_to_1980_seconds(date_val: str, is_end: bool = False) -> int:
     """Calculates seconds since 1980-01-01 00:00:00 as required by Choice Historical API"""

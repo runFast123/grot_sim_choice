@@ -103,6 +103,38 @@ master once they expire, so very old date ranges may need a CSV upload instead.
 
 ---
 
+## Picking a contract by strike price
+
+There is no token to type. Pick the symbol, then the **Exchange segment** and **Instrument**:
+
+- **NSE / BSE Cash / Index**: the token comes from the symbol you pick (or type, e.g. `TCS`).
+- **NSE F&O, BSE F&O, MCX, NSE Currency**: choose **Future**, **Call (CE)** or **Put (PE)**,
+  then the **Expiry** and, for options, the **Strike price** (the box suggests the listed strikes).
+
+`/api/scrip/chain` lists the live expiries and strikes for the underlying and
+`/api/scrip/contract` turns symbol + segment + expiry + CE/PE + strike into the Choice
+token, so **Fetch candles** always asks for the contract shown on screen. Cash names map onto
+their derivatives (`NIFTY 50` → `NIFTY`, `NIFTY BANK` → `BANKNIFTY`). A strike that is not
+listed is refused with the nearest listed strikes. Choice's contract list only holds contracts
+that have not expired, so expired options need a CSV upload.
+
+---
+
+## Delivery carry forward
+
+**Replay window → Delivery carry forward** replays from the selected date onward and does
+not square off at day end: open positions carry to the next trading day (CNC delivery for
+cash, NRML for F&O / MCX) and keep their ladder. Notes:
+
+- Trades held overnight are tagged `· CARRIED` in the trade log and show **CARRIED** in open orders.
+- With the *Cash Intraday* cost model, overnight trades are charged at *Cash Delivery* rates
+  (STT 0.1% both sides, stamp 0.015% on buy, brokerage from the ₹/order box).
+- Cash shorts cannot be held overnight, so they are still squared off at day end.
+- Positions open at the last bar stay open and are reported as unrealised P&L.
+- Daily max profit / max loss measure the day's move, starting from the previous close.
+
+---
+
 ## Desktop app (Windows .exe)
 
 The same simulator also ships as a single Windows program, `GROT Simulator.exe`, for
