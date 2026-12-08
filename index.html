@@ -738,9 +738,13 @@
         if ($('appStatus')) $('appStatus').textContent = `Connected (Vendor: ${data.vendor_id})`;
         setModalAuthMsg('');
       } else {
-        if ($('appStatus')) $('appStatus').textContent = 'Choice API Not Connected (Requires Login)';
+        if ($('appStatus')) $('appStatus').textContent = data.api_key_expired
+          ? `Choice API Key Expired (${data.api_key_expires_at || 'renew in Choice FinX'})`
+          : 'Choice API Not Connected (Requires Login)';
         if (data.has_credentials === false) {
           setModalAuthMsg('No credentials stored on the server yet — configure them below first.', 'error');
+        } else if (data.api_key_expired) {
+          setModalAuthMsg(`Your stored Choice API key expired on ${data.api_key_expires_at || 'an earlier date'}. Generate a new key in Choice FinX and update it via "Configure server secrets" below.`, 'error');
         } else {
           // Choice issues a session per trading day, so one login each day is
           // expected. The stored API key is reused — nothing to re-enter.
@@ -857,6 +861,32 @@
   function segmentValue() { return +$('apiSegment').value; }
   function isDerivativeSegment(seg = segmentValue()) { return !CASH_SEGMENTS.has(+seg); }
   function setNote(text) { const n = $('symbolNote'); if (n) n.textContent = text; }
+
+  // Contract-list lookups. While the server is still loading Choice's
+  // contract list it answers 503 {loading:true}; wait and retry instead of
+  // making the user click again.
+  async function scripFetch(url, onWait) {
+    const started = Date.now();
+    for (let attempt = 1; ; attempt++) {
+      let res, data;
+      try {
+        res = await fetch(url);
+        data = await res.json();
+      } catch (e) {
+        data = { status: 'error', loading: true, message: 'Server not reachable' };
+        res = { status: 0 };
+      }
+      const waiting = data && data.loading && (res.status === 503 || res.status === 0);
+      if (!waiting || Date.now() - started > 120000) return data;
+      if (onWait) onWait(attempt);
+      await new Promise(r => setTimeout(r, Math.min(8000, 1000 * (data.retry_after || 3))));
+    }
+  }
+  const loadingNote = what => attempt =>
+    setNote(`Loading Choice contract list for ${what}… (first use of the day takes a few seconds${attempt > 1 ? `, try ${attempt}` : ''})`);
+
+  // Warm the contract list as soon as the page opens.
+  fetch('/api/scrip/status').catch(() => {});
   function fmtStrike(v) { return Number.isFinite(+v) ? String(+(+v).toFixed(4)) : ''; }
   function expiryLabel(iso) {
     const d = parseDate(iso);
@@ -902,8 +932,8 @@
       setNote(`Loading ${symbol} contracts…`);
       $('apiExpiry').innerHTML = '<option value="">Loading…</option>';
       try {
-        const res = await fetch(`/api/scrip/chain?symbol=${encodeURIComponent(symbol)}&segment=${seg}`);
-        const data = await res.json();
+        const data = await scripFetch(`/api/scrip/chain?symbol=${encodeURIComponent(symbol)}&segment=${seg}`,
+          a => { if (seq === contractSeq) loadingNote(symbol)(a); });
         if (seq !== contractSeq) return false;
         if (data.status !== 'success') throw new Error(data.message || 'Contract lookup failed');
         chainState = { key, symbol: data.symbol, segment: seg, expiries: data.expiries };
@@ -955,8 +985,8 @@
     const q = new URLSearchParams({ symbol: chainState.symbol, segment: seg, type: inst, expiry });
     if (inst !== 'FUT') q.set('strike', strikeRaw);
     try {
-      const res = await fetch(`/api/scrip/contract?${q}`);
-      const data = await res.json();
+      const data = await scripFetch(`/api/scrip/contract?${q}`,
+        a => { if (seq === contractSeq) loadingNote(chainState.symbol)(a); });
       if (seq !== contractSeq) return false;
       if (data.status !== 'success') throw new Error(data.message || 'Contract not found');
       const r = data.result;
@@ -979,8 +1009,7 @@
     const typed = symbolInput.value.trim();
     if (!typed || typed === cashPickLabel) return true;
     try {
-      const res = await fetch(`/api/scrip/search?query=${encodeURIComponent(typed)}&segment=${seg}`);
-      const data = await res.json();
+      const data = await scripFetch(`/api/scrip/search?query=${encodeURIComponent(typed)}&segment=${seg}`, loadingNote(typed));
       const up = typed.toUpperCase();
       const hit = (data.results || []).find(r => +r.segment_id === seg && (r.symbol.toUpperCase() === up || (r.name || '').toUpperCase() === up || String(r.token) === typed));
       if (!hit) { setNote(`${typed}: not found in this segment. Pick it from the list.`); return false; }
@@ -1062,8 +1091,7 @@
     const note = $('symbolNote');
     if (note) note.textContent = `Finding the nearest ${name} futures contract…`;
     try {
-      const res = await fetch(`/api/scrip/resolve?symbol=${encodeURIComponent(name)}`);
-      const data = await res.json();
+      const data = await scripFetch(`/api/scrip/resolve?symbol=${encodeURIComponent(name)}`, loadingNote(name));
       if (data.status !== 'success') throw new Error(data.message || 'Contract lookup failed');
       const r = data.result;
       window.selectSymbol(r.symbol, r.segment_id, r.token, r.lot);

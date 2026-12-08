@@ -1,22 +1,25 @@
 import os
+import io
+import csv
 import json
+import time
 import base64
 import datetime
+import ipaddress
 import re
+import tempfile
 import threading
 import html as html_lib
+import functools
 import requests
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 
-# Try importing the official choice_api / kkunal package
-try:
-    from choice_api import ChoiceClient, BASE_URL_OMNE, BASE_URL_FINX, ScripMaster
-    HAS_CHOICE_PKG = True
-except ImportError:
-    HAS_CHOICE_PKG = False
-    BASE_URL_OMNE = "https://finxomne.choiceindia.com"
-    BASE_URL_FINX = "https://finx.choiceindia.com"
+# Avoid importing choice_api.__init__ eagerly: it pulls in pandas/numpy via
+# indicators.py, which stalls startup and inflates serverless cold starts.
+HAS_CHOICE_PKG = False
+BASE_URL_OMNE = "https://finxomne.choiceindia.com"
+BASE_URL_FINX = "https://finx.choiceindia.com"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INDEX_FILE = "index.html"
@@ -34,7 +37,203 @@ PRIVATE_STATIC_NAMES = {"secrets.json", "server.py", "requirements.txt", "vercel
 
 # In-memory session store & client
 scrip_master = None
+scrip_master_error = ""
+scrip_master_load_seconds = None
+# Held while a download runs, so concurrent requests wait for one download
+# instead of each starting their own.
+scrip_master_lock = threading.Lock()
 choice_client = None
+
+# Vercel / AWS Lambda freeze the process between requests, so a background
+# thread started in one request never finishes on its own there. Requests that
+# need the contract list load it themselves (or wait for the load in progress).
+IS_SERVERLESS = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+# How long a request that needs the contract list waits for it to load.
+SCRIP_MASTER_WAIT_SECONDS = float(os.environ.get("SCRIP_MASTER_WAIT_SECONDS", "50"))
+SCRIP_MASTER_URL = "https://scripmaster.choiceindia.com/scripmaster/SCRIP_MASTER_{date}.csv"
+# Columns the app reads. The CSV has ~24; keeping these cuts memory and parse time.
+SCRIP_COLUMNS = ("Exchange", "Segment", "Token", "UnderlyingToken", "Symbol", "SecName", "SecDesc",
+                 "Series", "Instrument", "Expiry", "OptionType", "StrikePrice", "PriceDivisor",
+                 "MarketLot", "PriceUnit", "QtyUnit")
+
+
+def scrip_master_loading():
+    return scrip_master_lock.locked()
+
+
+class ChoiceScripMaster:
+    """
+    Pandas-free Choice Scrip Master: downloads the day's CSV (in parallel byte
+    ranges when the server allows it), keeps only the columns the app uses and
+    indexes futures/options by (segment, symbol) so lookups do not scan all
+    ~155k rows. Falls back to the newest copy cached on disk when Choice's
+    server cannot be reached.
+    """
+
+    CACHE_PREFIX = "choice_scrip_master_"
+
+    def __init__(self):
+        self.all_rows = []
+        self.by_symbol = {}
+        self.is_loaded = False
+        self.loaded_date = ""      # date in the CSV's file name, e.g. 08Dec2026
+        self.loaded_on = None      # local date this copy was loaded
+        self.last_error = ""
+        self.from_stale_cache = False
+
+    def _cache_path(self, date_str):
+        return os.path.join(tempfile.gettempdir(), f"{self.CACHE_PREFIX}{date_str}.csv")
+
+    def _parse_text(self, csv_text):
+        reader = csv.reader(io.StringIO(csv_text))
+        try:
+            header = [h.strip() for h in next(reader)]
+        except StopIteration:
+            return []
+        cols = [(name, header.index(name)) for name in SCRIP_COLUMNS if name in header]
+        if "Token" not in header:
+            return []
+        token_at = header.index("Token")
+        rows = []
+        for rec in reader:
+            if len(rec) <= token_at or not rec[token_at].strip():
+                continue
+            width = len(rec)
+            rows.append({name: (rec[i].strip() if i < width else "") for name, i in cols})
+        return rows
+
+    def _use(self, rows, date_str):
+        index = {}
+        for row in rows:
+            instrument = row.get("Instrument", "").upper()
+            if instrument.startswith("FUT") or instrument in OPTION_INSTRUMENTS:
+                key = (row.get("Segment", ""), row.get("Symbol", "").upper())
+                index.setdefault(key, []).append(row)
+        self.all_rows = rows
+        self.by_symbol = index
+        self.loaded_date = date_str
+        self.loaded_on = datetime.date.today()
+        self.is_loaded = True
+
+    def is_stale(self):
+        """Loaded on an earlier day, so it misses today's new contracts."""
+        return bool(self.is_loaded and (self.from_stale_cache or self.loaded_on != datetime.date.today()))
+
+    def _download(self, url):
+        """Return the file's bytes, or None on 404. Parallel ranges when possible."""
+        headers = {"User-Agent": "Mozilla/5.0"}
+        size = 0
+        try:
+            head = requests.head(url, headers=headers, timeout=(5, 10))
+            if head.status_code == 404:
+                return None
+            if head.ok and "bytes" in head.headers.get("Accept-Ranges", ""):
+                size = int(head.headers.get("Content-Length") or 0)
+        except (requests.RequestException, ValueError):
+            size = 0
+
+        if size > 4_000_000:
+            parts = 6
+            step = size // parts + 1
+            ranges = [(i, min(i + step, size) - 1) for i in range(0, size, step)]
+            chunks = [None] * len(ranges)
+
+            def grab(n, start, end):
+                r = requests.get(url, headers=dict(headers, Range=f"bytes={start}-{end}"), timeout=(5, 40))
+                if r.status_code == 206 and len(r.content) == end - start + 1:
+                    chunks[n] = r.content
+
+            threads = [threading.Thread(target=grab, args=(n, s, e), daemon=True) for n, (s, e) in enumerate(ranges)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(45)
+            if all(c is not None for c in chunks):
+                return b"".join(chunks)
+            # Any part failed: fall through to one plain download.
+
+        resp = requests.get(url, headers=headers, timeout=(5, 60))
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.content
+
+    def _read_cache(self, path):
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 100_000:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    return self._parse_text(f.read())
+        except Exception:
+            pass
+        return []
+
+    def fetch(self):
+        self.last_error = ""
+        now = datetime.datetime.now()
+        for days_back in range(3):
+            date_str = (now - datetime.timedelta(days=days_back)).strftime("%d%b%Y")
+            cache_file = self._cache_path(date_str)
+
+            rows = self._read_cache(cache_file)
+            if rows:
+                self._use(rows, date_str)
+                return True
+
+            url = SCRIP_MASTER_URL.format(date=date_str)
+            for attempt in range(2):
+                try:
+                    body = self._download(url)
+                    if body is None:
+                        break  # not published for this date; try the day before
+                    csv_text = body.decode("utf-8", errors="ignore")
+                    rows = self._parse_text(csv_text)
+                    if not rows:
+                        self.last_error = f"Empty scrip master CSV ({date_str})"
+                        break
+                    self._use(rows, date_str)
+                    try:
+                        tmp = cache_file + ".part"
+                        with open(tmp, "w", encoding="utf-8", errors="ignore") as f:
+                            f.write(csv_text)
+                        os.replace(tmp, cache_file)
+                        self._prune_cache(keep=cache_file)
+                    except Exception:
+                        pass
+                    return True
+                except Exception as e:
+                    self.last_error = str(e) or type(e).__name__
+                    time.sleep(0.5 * (attempt + 1))
+
+        # Choice unreachable: an older copy still resolves every contract that
+        # has not expired since, which beats having no contract list at all.
+        for path in self._cached_files():
+            rows = self._read_cache(path)
+            if rows:
+                date_str = os.path.basename(path)[len(self.CACHE_PREFIX):-4]
+                self._use(rows, date_str)
+                self.from_stale_cache = True
+                return True
+
+        if not self.last_error:
+            self.last_error = "Could not download Choice Scrip Master CSV."
+        return False
+
+    def _cached_files(self):
+        folder = tempfile.gettempdir()
+        try:
+            names = [n for n in os.listdir(folder) if n.startswith(self.CACHE_PREFIX) and n.endswith(".csv")]
+        except OSError:
+            return []
+        paths = [os.path.join(folder, n) for n in names]
+        return sorted(paths, key=lambda p: os.path.getmtime(p), reverse=True)
+
+    def _prune_cache(self, keep):
+        for path in self._cached_files()[3:]:
+            if path != keep:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 auth_state = {
     "logged_in": False,
     "vendor_id": os.environ.get("CHOICE_VENDOR_ID", ""),
@@ -78,7 +277,10 @@ UNIT_IN_GRAMS = {"GRMS": 1.0, "GRAMS": 1.0, "GMS": 1.0, "KGS": 1000.0, "KG": 100
 
 def parse_expiry(value):
     """Scrip master expiries look like '04DEC26'. Returns a date or None."""
-    text = str(value or "").strip().upper()
+    return _parse_expiry_text(str(value or "").strip().upper())
+
+@functools.lru_cache(maxsize=4096)
+def _parse_expiry_text(text):
     if not text:
         return None
     for fmt in ("%d%b%y", "%d%b%Y"):
@@ -132,11 +334,24 @@ def scrip_row_to_result(row):
         "lot": contract_multiplier(row)
     }
 
+def _candidate_rows(segment, symbols, rows=None):
+    """Rows to scan: the given rows, else the master's (segment, symbol) index."""
+    if rows is not None:
+        return rows
+    master = scrip_master
+    index = getattr(master, "by_symbol", None)
+    if index is None:
+        return getattr(master, "all_rows", [])
+    found = []
+    for sym in symbols:
+        found.extend(index.get((str(segment), sym), []))
+    return found
+
 def nearest_future(symbol, segment=MCX_SEGMENT, today=None, rows=None):
     """The live futures contract for symbol with the closest expiry, or None."""
     today = today or datetime.date.today()
-    rows = rows if rows is not None else getattr(scrip_master, "all_rows", [])
     symbol = str(symbol or "").strip().upper()
+    rows = _candidate_rows(segment, [symbol], rows)
     best, best_expiry = None, None
     for row in rows:
         if str(row.get("Segment", "")).strip() != segment:
@@ -198,13 +413,13 @@ def contract_rows(symbol, segment, today=None, rows=None):
     and returns (resolved_symbol, rows). Expired contracts are left out.
     """
     today = today or datetime.date.today()
-    rows = rows if rows is not None else getattr(scrip_master, "all_rows", [])
     segment = derivative_segment(segment)
     raw = re.sub(r"\s+", " ", str(symbol or "").strip().upper())
     candidates = []
     for cand in (INDEX_ALIASES.get(raw), raw, raw.split(" ")[0] if raw else ""):
         if cand and cand not in candidates:
             candidates.append(cand)
+    rows = _candidate_rows(segment, candidates, rows)
     by_symbol = {cand: [] for cand in candidates}
     for row in rows:
         if str(row.get("Segment", "")).strip() != segment:
@@ -364,6 +579,53 @@ def extract_credentials(req_data=None, req_obj=None):
         "logged_in": bool(session_id and vendor_id)
     }
 
+def _is_public_ip(ip_str):
+    try:
+        addr = ipaddress.ip_address(str(ip_str or "").strip())
+        return not (addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast)
+    except ValueError:
+        return False
+
+
+def _extract_public_client_ip(req_obj):
+    if not req_obj:
+        return ""
+    candidates = [
+        req_obj.headers.get("X-Forwarded-For", "").split(",")[0].strip(),
+        req_obj.headers.get("X-Real-IP", "").strip(),
+        req_obj.headers.get("CF-Connecting-IP", "").strip(),
+        getattr(req_obj, "remote_addr", "") or "",
+    ]
+    for cand in candidates:
+        if cand and _is_public_ip(cand):
+            return cand
+    return ""
+
+
+def jwt_expiry_info(token):
+    """Inspect a Choice JWT API key's exp and CliIPAddress claims without verifying signature."""
+    info = {"expired": False, "expires_at": "", "ip": ""}
+    tok = str(token or "").strip()
+    parts = tok.split(".")
+    if len(parts) < 2:
+        return info
+    try:
+        payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+        if not isinstance(payload, dict):
+            return info
+        info["ip"] = str(payload.get("CliIPAddress") or "").strip()
+        exp = payload.get("exp")
+        if exp is not None:
+            exp_ts = float(exp)
+            dt = datetime.datetime.fromtimestamp(exp_ts)
+            info["expires_at"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+            info["expired"] = time.time() > exp_ts
+    except Exception:
+        pass
+    return info
+
+
 def get_headers(creds=None, req_obj=None):
     c = creds or auth_state
     headers = {
@@ -377,35 +639,17 @@ def get_headers(creds=None, req_obj=None):
         sess = str(c["session_id"]).strip()
         headers["Authorization"] = f"SessionId {sess}"
 
-    # Forward client IP headers so Choice gateway can verify the user's declared Static IP
-    if req_obj:
-        client_ip = (
-            req_obj.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            or req_obj.headers.get("X-Real-IP", "").strip()
-            or req_obj.headers.get("CF-Connecting-IP", "").strip()
-            or getattr(req_obj, "remote_addr", "")
-        )
-        if client_ip:
-            headers["X-Forwarded-For"] = client_ip
-            headers["X-Real-IP"] = client_ip
-            headers["Client-IP"] = client_ip
+    # Forward public client IP headers (never 127.0.0.1 / private loopback)
+    client_ip = _extract_public_client_ip(req_obj)
+    if client_ip:
+        headers["X-Forwarded-For"] = client_ip
+        headers["X-Real-IP"] = client_ip
+        headers["Client-IP"] = client_ip
     return headers
 
 def init_choice_client():
     global choice_client
-    if HAS_CHOICE_PKG and auth_state["vendor_id"] and auth_state["api_key"]:
-        try:
-            choice_client = ChoiceClient(
-                vendor_id=auth_state["vendor_id"],
-                api_key=auth_state["api_key"],
-                base_url=auth_state["base_url"]
-            )
-            if auth_state["session_id"]:
-                choice_client.session_id = auth_state["session_id"]
-            if auth_state["access_token"]:
-                choice_client.access_token = auth_state["access_token"]
-        except Exception as e:
-            print(f"Error initializing ChoiceClient: {e}")
+    choice_client = None
 
 # Credentials have two different lifetimes and must be treated separately:
 #   LONG_LIVED  issued once in the Choice portal, valid until you change them
@@ -534,19 +778,106 @@ def save_secrets_to_file(vendor_id, api_key, mobile_no, base_url):
 load_secrets_from_file()
 load_session_from_file()
 
-# Asynchronously load Choice Scrip Master
-def load_scrip_master_async():
-    global scrip_master
-    if HAS_CHOICE_PKG:
-        try:
-            print("Background: Fetching Choice Scrip Master CSV...")
-            scrip_master = ScripMaster()
-            scrip_master.fetch()
-            print("Background: Choice Scrip Master loaded successfully.")
-        except Exception as e:
-            print(f"Background: Scrip Master fetch warning: {e}")
+# Choice Scrip Master loading. A request that needs the contract list waits
+# for it (loading it itself if nothing else is), so it works on serverless
+# hosts where a background thread is frozen between requests.
+def _load_scrip_master_now():
+    """Download + parse. The caller must hold scrip_master_lock."""
+    global scrip_master, scrip_master_error, scrip_master_load_seconds
+    started = time.time()
+    try:
+        print("Scrip Master: fetching Choice contract list...")
+        master = ChoiceScripMaster()
+        if master.fetch():
+            scrip_master = master
+            scrip_master_error = ""
+            scrip_master_load_seconds = round(time.time() - started, 2)
+            note = " (older cached copy: Choice unreachable)" if master.from_stale_cache else ""
+            print(f"Scrip Master: loaded {len(master.all_rows)} contracts ({master.loaded_date}) "
+                  f"in {scrip_master_load_seconds}s{note}.")
+            if master.from_stale_cache:
+                scrip_master_error = master.last_error
+            return True
+        scrip_master_error = master.last_error or "Could not download Choice Scrip Master."
+    except Exception as e:
+        scrip_master_error = str(e) or type(e).__name__
+    print(f"Scrip Master: load failed: {scrip_master_error}")
+    return False
 
-threading.Thread(target=load_scrip_master_async, daemon=True).start()
+
+def _master_ready(master=None):
+    return bool(getattr(master if master is not None else scrip_master, "is_loaded", False))
+
+
+def _background_load(refresh=False):
+    if not scrip_master_lock.acquire(blocking=False):
+        return  # a load is already running
+    try:
+        current = scrip_master
+        if refresh:
+            if _master_ready(current) and not current.is_stale():
+                return
+            # On failure scrip_master is left as it was, so yesterday's
+            # list keeps serving until a refresh succeeds.
+            _load_scrip_master_now()
+        elif not _master_ready():
+            _load_scrip_master_now()
+    finally:
+        scrip_master_lock.release()
+
+
+_last_refresh_attempt = 0.0
+
+
+def start_scrip_master_load(refresh=False):
+    global _last_refresh_attempt
+    if refresh:
+        # At most one refresh attempt every 10 minutes.
+        if time.time() - _last_refresh_attempt < 600:
+            return
+        _last_refresh_attempt = time.time()
+    threading.Thread(target=_background_load, kwargs={"refresh": refresh}, daemon=True).start()
+
+
+def get_scrip_master(wait=None):
+    """
+    The loaded contract list, or None. With wait > 0 a request blocks until the
+    list is loaded (doing the download itself when no other thread is).
+    """
+    wait = SCRIP_MASTER_WAIT_SECONDS if wait is None else wait
+    master = scrip_master
+    if _master_ready(master):
+        stale = getattr(master, "is_stale", None)
+        if callable(stale) and stale() and not scrip_master_loading():
+            start_scrip_master_load(refresh=True)
+        return master
+    if wait <= 0:
+        if not scrip_master_loading():
+            start_scrip_master_load()
+        return None
+    if scrip_master_lock.acquire(timeout=wait):
+        try:
+            if not _master_ready():
+                _load_scrip_master_now()
+        finally:
+            scrip_master_lock.release()
+    return scrip_master if _master_ready() else None
+
+
+def ensure_scrip_master_loading():
+    """Kick off a background load (used at startup). Returns True if already loaded."""
+    if _master_ready():
+        return True
+    if not scrip_master_loading():
+        start_scrip_master_load()
+    return False
+
+
+# Start downloading at import so the list is usually ready before anyone asks.
+# On serverless this only gives a head start; requests finish the job.
+# SCRIP_MASTER_AUTOLOAD=0 (used by the tests) skips it.
+if os.environ.get("SCRIP_MASTER_AUTOLOAD", "1") != "0":
+    ensure_scrip_master_loading()
 
 @app.route("/")
 def serve_index():
@@ -602,6 +933,14 @@ and are the only option on read-only hosts such as Vercel.</p>
 
 def render_bootstrap_page(message_html=""):
     base = auth_state.get("base_url") or DEFAULT_BASE_URL
+    if not message_html and auth_state.get("api_key"):
+        key_info = jwt_expiry_info(auth_state.get("api_key"))
+        if key_info["expired"]:
+            message_html = (
+                f'<div class="msg warn">Your saved Choice API key expired on '
+                f'<b>{html_lib.escape(key_info["expires_at"])}</b>. '
+                f'Generate a new API key in the Choice FinX portal and save it below.</div>'
+            )
     return BOOTSTRAP_PAGE.format(
         message=message_html,
         vendor_id=html_lib.escape(auth_state.get("vendor_id", "")),
@@ -651,13 +990,8 @@ def admin_bootstrap():
 def auth_status():
     data = request.get_json(silent=True) or {}
     creds = extract_credentials(data, request)
-    client_ip = (
-        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        or request.headers.get("X-Real-IP", "").strip()
-        or request.headers.get("CF-Connecting-IP", "").strip()
-        or request.remote_addr
-        or ""
-    )
+    client_ip = _extract_public_client_ip(request)
+    key_info = jwt_expiry_info(creds.get("api_key"))
     # This endpoint is unauthenticated, so it reports state as booleans only.
     # It must never carry the api key, session id, access token, the live OTP,
     # or the registered mobile number. auth_validate still reads last_otp from
@@ -668,20 +1002,19 @@ def auth_status():
         "vendor_id": creds["vendor_id"],
         "has_session": bool(creds["session_id"]),
         "has_credentials": bool(creds["vendor_id"] and creds["api_key"] and creds["mobile_no"]),
+        "api_key_expired": key_info["expired"],
+        "api_key_expires_at": key_info["expires_at"],
+        "api_key_ip": key_info["ip"],
+        "scrip_master_loaded": _master_ready(),
+        "scrip_master_loading": scrip_master_loading(),
+        "scrip_master_error": scrip_master_error,
         "base_url": creds["base_url"],
         "client_ip": client_ip
     })
 
 @app.route("/api/client_ip", methods=["GET"])
 def get_client_ip():
-    client_ip = (
-        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        or request.headers.get("X-Real-IP", "").strip()
-        or request.headers.get("CF-Connecting-IP", "").strip()
-        or request.remote_addr
-        or ""
-    )
-    return jsonify({"status": "success", "ip": client_ip})
+    return jsonify({"status": "success", "ip": _extract_public_client_ip(request)})
 
 @app.route("/api/auth/get_client_otp", methods=["POST"])
 def auth_get_client_otp():
@@ -703,6 +1036,14 @@ def auth_get_client_otp():
         return jsonify({"status": "error", "message": "Vendor ID / Client ID is required"}), 400
     if not api_key:
         return jsonify({"status": "error", "message": "API Key / Bearer token is required"}), 400
+
+    key_info = jwt_expiry_info(api_key)
+    if key_info["expired"]:
+        return jsonify({
+            "status": "error",
+            "api_key_expired": True,
+            "message": f"Your Choice API key expired on {key_info['expires_at']}. Generate a new API key in the Choice FinX portal and save it in /admin/bootstrap."
+        }), 401
 
     auth_state["mobile_no"] = mobile_no
     auth_state["vendor_id"] = vendor_id
@@ -873,52 +1214,38 @@ def auth_login_auto():
             "message": "Server has no Choice credentials yet. Open /admin/bootstrap to store your Client ID, API Key and mobile number (or set CHOICE_VENDOR_ID / CHOICE_API_KEY / CHOICE_MOBILE)."
         }), 400
 
+    key_info = jwt_expiry_info(api_key)
+    if key_info["expired"]:
+        return jsonify({
+            "status": "error",
+            "api_key_expired": True,
+            "message": f"Your Choice API key expired on {key_info['expires_at']}. Generate a new API key in the Choice FinX portal and save it in /admin/bootstrap (or the desktop app)."
+        }), 401
+
     auth_state["mobile_no"] = mobile_no
     auth_state["vendor_id"] = vendor_id
     auth_state["api_key"] = api_key
     auth_state["base_url"] = base_url
 
-    # Use ChoiceClient if available
-    if HAS_CHOICE_PKG:
-        try:
-            client = ChoiceClient(vendor_id=vendor_id, api_key=api_key, base_url=base_url)
-            sess_id = client.login(mobile_no)
-            
-            auth_state["session_id"] = str(client.session_id)
-            auth_state["access_token"] = str(client.access_token or api_key)
-            auth_state["logged_in"] = True
-            
-            global choice_client
-            choice_client = client
-            save_session_to_file()
-
-            return jsonify({
-                "status": "success",
-                "message": f"Choice 1-Click Login successful! SessionId: {sess_id[:10]}...",
-                "session_id": str(sess_id),
-                "access_token": auth_state["access_token"],
-                "vendor_id": vendor_id,
-                "api_key": api_key,
-                "mobile_no": mobile_no,
-                "base_url": base_url,
-                "logged_in": True
-            })
-        except Exception:
-            pass # Fallback to manual requests below
-
-    # Fallback to direct requests
+    # Direct Choice OpenAPI login flow
     encoded_mobile = encode_mobile(mobile_no)
     headers = {"VendorId": vendor_id, "Bearer": api_key, "Content-Type": "application/json"}
     
     try:
         # Step 1: LoginTOTP
-        requests.post(f"{base_url}/api/OpenAPIV1/LoginTOTP", json={"MobileNo": encoded_mobile}, headers=headers, timeout=15)
+        r1 = requests.post(f"{base_url}/api/OpenAPIV1/LoginTOTP", json={"MobileNo": encoded_mobile}, headers=headers, timeout=15)
         # Step 2: GetClientLoginTOTP
         r2 = requests.post(f"{base_url}/api/OpenAPIV1/GetClientLoginTOTP", json={"MobileNo": encoded_mobile}, headers=headers, timeout=15)
         r2_data = r2.json() if r2.status_code == 200 else {}
         otp = r2_data.get("Response")
         if not otp:
-            return jsonify({"status": "error", "message": f"Could not get OTP from Choice: {r2_data.get('Message') or r2.text}"}), 400
+            detail = r2_data.get("Message") or r2.text or f"HTTP {r2.status_code}"
+            if r2.status_code == 401 or r1.status_code == 401:
+                return jsonify({
+                    "status": "error",
+                    "message": f"Choice rejected your API Key / Vendor ID (HTTP {r2.status_code}: {detail}). Please generate a fresh API key in Choice FinX Portal and update it in /admin/bootstrap."
+                }), 401
+            return jsonify({"status": "error", "message": f"Could not get OTP from Choice: {detail}"}), 400
 
         # Step 3: ValidateTOTP
         r3 = requests.post(f"{base_url}/api/OpenAPIV1/ValidateTOTP", json={"MobileNo": encoded_mobile, "OTP": str(otp)}, headers=headers, timeout=15)
@@ -996,9 +1323,10 @@ def search_scrip():
     wants_options = bool(re.search(r"\d|CE$|PE$", query))
 
     # 1. Search dynamically from Choice ScripMaster
-    if query and getattr(scrip_master, "is_loaded", False):
+    master = get_scrip_master() if query else None
+    if query and master:
         scored = []
-        for row in getattr(scrip_master, "all_rows", []):
+        for row in master.all_rows:
             d_symbol = row.get('Symbol', '').strip().upper()
             d_sec_desc = row.get('SecDesc', '').strip().upper()
             d_token = row.get('Token', '').strip()
@@ -1033,14 +1361,21 @@ def search_scrip():
             except Exception:
                 continue
 
-    # 2. Add / fallback to preset scrips
-    if not results:
-        query_lower = query.lower()
-        for s in DEFAULT_SCRIPS:
-            if segment and str(s.get("segment_id")) != segment:
-                continue
-            if not query_lower or query_lower in s["symbol"].lower() or query_lower in s["name"].lower() or query_lower in str(s["token"]):
-                results.append(s)
+    # 2. Include / fallback to preset scrips (e.g. SENSEX Token 1, NIFTY 50 Token 26000)
+    # so index presets are never drowned out by ETFs sharing the same name.
+    seen_keys = {(int(r.get("segment_id") or 0), int(r.get("token") or 0)) for r in results}
+    query_lower = query.lower()
+    preset_hits = []
+    for s in DEFAULT_SCRIPS:
+        if segment and str(s.get("segment_id")) != segment:
+            continue
+        if not query_lower or query_lower in s["symbol"].lower() or query_lower in s["name"].lower() or query_lower in str(s["token"]):
+            key = (int(s["segment_id"]), int(s["token"]))
+            if key not in seen_keys:
+                preset_hits.append(s)
+                seen_keys.add(key)
+    if preset_hits:
+        results = preset_hits + results if results else preset_hits
 
     return jsonify({
         "status": "success",
@@ -1057,23 +1392,44 @@ def resolve_scrip():
     symbol = request.args.get("symbol", "").strip().upper()
     if not symbol:
         return jsonify({"status": "error", "message": "symbol is required"}), 400
-    if not getattr(scrip_master, "is_loaded", False):
-        return jsonify({
-            "status": "error",
-            "loading": True,
-            "message": "Choice contract list is still downloading (about 22 MB). Try again in a minute."
-        }), 503
+    if not get_scrip_master():
+        return _master_loading_response()
     row = nearest_future(symbol)
     if not row:
         return jsonify({"status": "error", "message": f"No live MCX futures contract found for {symbol}."}), 404
     return jsonify({"status": "success", "result": scrip_row_to_result(row)})
 
 def _master_loading_response():
+    loading = scrip_master_loading()
+    if not loading:
+        start_scrip_master_load()
+    msg = "Choice contract list is still loading. Retrying automatically…"
+    if scrip_master_error and not loading:
+        msg = f"Choice contract list unavailable ({scrip_master_error}). Retrying automatically…"
     return jsonify({
         "status": "error",
         "loading": True,
-        "message": "Choice contract list is still downloading (about 22 MB). Try again in a minute."
+        "retry_after": 3,
+        "message": msg
     }), 503
+
+@app.route("/api/scrip/status", methods=["GET"])
+def scrip_status():
+    """Loads the contract list (waiting for it) and reports its state. The page
+    calls this on open so the list is ready before the user picks a contract."""
+    wait = SCRIP_MASTER_WAIT_SECONDS if request.args.get("wait", "1") != "0" else 0
+    master = get_scrip_master(wait=wait)
+    body = {
+        "status": "success" if master else "error",
+        "loaded": bool(master),
+        "loading": scrip_master_loading(),
+        "contracts": len(getattr(master, "all_rows", []) or []),
+        "date": getattr(master, "loaded_date", ""),
+        "stale": bool(master and callable(getattr(master, "is_stale", None)) and master.is_stale()),
+        "load_seconds": scrip_master_load_seconds,
+        "error": scrip_master_error,
+    }
+    return jsonify(body), (200 if master else 503)
 
 @app.route("/api/scrip/chain", methods=["GET"])
 def scrip_chain():
@@ -1088,7 +1444,7 @@ def scrip_chain():
         return jsonify({"status": "error", "message": "symbol is required"}), 400
     if segment not in DERIVATIVE_SEGMENTS:
         return jsonify({"status": "error", "message": f"Segment {segment} has no futures or options."}), 400
-    if not getattr(scrip_master, "is_loaded", False):
+    if not get_scrip_master():
         return _master_loading_response()
     resolved, chain = build_chain(symbol, segment)
     if not chain:
@@ -1124,7 +1480,7 @@ def scrip_contract():
             return jsonify({"status": "error", "message": "Enter a strike price for CE / PE."}), 400
         if strike <= 0:
             return jsonify({"status": "error", "message": "Strike price must be above zero."}), 400
-    if not getattr(scrip_master, "is_loaded", False):
+    if not get_scrip_master():
         return _master_loading_response()
     row, nearby = find_contract(symbol, segment, expiry, kind, strike)
     if not row:
@@ -1174,13 +1530,27 @@ def get_historical_candles():
     if not creds.get("vendor_id"):
         return jsonify({
             "status": "error",
-            "message": "Choice Client ID / Vendor ID is missing. Please click '🔑 Login / Settings' in the top bar to log in or enter your Choice credentials."
+            "message": "Choice Client ID / Vendor ID is missing. Please click 'Login' in the top bar to log in or configure your Choice credentials."
         }), 401
 
-    if not creds.get("session_id") and not creds.get("api_key"):
+    if not creds.get("api_key"):
         return jsonify({
             "status": "error",
-            "message": "Active Choice Session ID is missing. Please click '🔑 Login / Settings' to authenticate or paste your active Session ID."
+            "message": "Choice API Key is missing. Open /admin/bootstrap (or the desktop app) to store your Choice API key."
+        }), 401
+
+    key_info = jwt_expiry_info(creds.get("api_key"))
+    if key_info["expired"]:
+        return jsonify({
+            "status": "error",
+            "api_key_expired": True,
+            "message": f"Your Choice API key expired on {key_info['expires_at']}. Generate a new API key in the Choice FinX portal, save it in /admin/bootstrap, and click 1-Click Login."
+        }), 401
+
+    if not creds.get("session_id"):
+        return jsonify({
+            "status": "error",
+            "message": "No active Choice session for today. Please click 'Login' → '1-Click Login' in the top bar first."
         }), 401
 
     # Direct HTTP Request with 1980 epoch dates
@@ -1213,8 +1583,8 @@ def get_historical_candles():
             if resp.status_code == 200:
                 res_json = resp.json()
                 if res_json.get("Status") == "Success":
-                    chart_resp = res_json.get("Response", {})
-                    history = chart_resp.get("lstChartHistory", [])
+                    chart_resp = res_json.get("Response") or {}
+                    history = chart_resp.get("lstChartHistory") or []
                     divisor = float(chart_resp.get("PriceDivisor", 1) or 1)
                     epoch_1980 = datetime.datetime(1980, 1, 1)
 
@@ -1222,7 +1592,7 @@ def get_historical_candles():
                     for row in history:
                         parts = str(row).split(",")
                         if len(parts) >= 6:
-                            sec_offset = int(parts[0])
+                            sec_offset = int(float(parts[0]))
                             dt_obj = epoch_1980 + datetime.timedelta(seconds=sec_offset)
                             bars.append({
                                 "dt": dt_obj.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1247,21 +1617,21 @@ def get_historical_candles():
                             "message": f"Choice OpenAPI connected successfully, but returned no candles for Token {token} on Segment {segment_id} (IsDataAvailable={is_avail}).\n\nTips:\n• For NIFTY 50 Index use Token: 26000 (Segment: 1)\n• For BANKNIFTY Index use Token: 26009 (Segment: 1)\n• For SENSEX Index use Token: 1 (Segment: 3)\n• For stocks, search by name in the Symbol box.\n• Ensure the selected date range contains active market trading days.",
                             "raw": res_json
                         }), 404
+                else:
+                    last_status = 400
+                    last_resp_text = res_json.get("Message") or res_json.get("Reason") or resp.text
         except Exception as e:
+            last_status = 502
             last_resp_text = str(e)
             continue
 
-    client_ip = (
-        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        or request.headers.get("X-Real-IP", "").strip()
-        or request.remote_addr
-        or ""
-    )
+    client_ip = _extract_public_client_ip(request)
 
     if last_status == 401:
+        ip_note = f" (Client IP: {client_ip})" if client_ip else ""
         return jsonify({
             "status": "error",
-            "message": f"Choice API 401 Unauthorized: {last_resp_text}. (Client IP: {client_ip}). Please check that your Choice Portal API Key has your static IP registered or allows your IP.",
+            "message": f"Choice API 401 Unauthorized: {last_resp_text}.{ip_note} Your Choice session may have expired (click 1-Click Login) or your Choice Portal API Key static IP must match your public IP.",
             "client_ip": client_ip,
             "tried_gateways": urls_to_try
         }), 401
@@ -1276,7 +1646,7 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     print("=" * 65)
     print(f"  GROT Dynamic Ladder Simulator Server running on http://localhost:{port}")
-    print(f"  Choice SDK: {'Loaded (kkunal-1.2.0)' if HAS_CHOICE_PKG else 'Fallback HTTP'}")
+    print("  Choice SDK: Direct HTTP + Lightweight ScripMaster")
     print(f"  Session Status: {'Active Logged In' if auth_state['logged_in'] else 'Login Required'}")
     print("=" * 65)
     app.run(host="0.0.0.0", port=port, debug=False)

@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import datetime
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -12,6 +13,7 @@ try:
 except Exception:
     pass
 
+os.environ.setdefault("SCRIP_MASTER_AUTOLOAD", "0")  # tests stub the contract list
 from server import app, parse_date_to_1980_seconds, INDEX_FILE, auth_state  # noqa: E402
 
 def audit_html_dom():
@@ -222,6 +224,41 @@ def audit_flask_server():
         auth_state["logged_in"] = False
         r = client.post('/api/historical', json={"token": 26000, "from_date": "2026-03-01", "to_date": "2026-03-02"})
         assert r.status_code == 401, "Historical without auth should return 401"
+
+        # Having vendor_id + api_key WITHOUT today's session_id must still return 401
+        import base64, json as _json
+        exp_past = _json.dumps({"UserId": "V1", "CliIPAddress": "203.0.113.10", "exp": 1577836800}).encode()
+        expired_jwt = "eyJhbGciOiJIUzI1NiJ9." + base64.urlsafe_b64encode(exp_past).decode().rstrip("=") + ".sig"
+        exp_future = _json.dumps({"UserId": "V1", "CliIPAddress": "203.0.113.10", "exp": 4102444800}).encode()
+        valid_jwt = "eyJhbGciOiJIUzI1NiJ9." + base64.urlsafe_b64encode(exp_future).decode().rstrip("=") + ".sig"
+
+        auth_state["vendor_id"] = "V1"
+        auth_state["api_key"] = valid_jwt
+        auth_state["mobile_no"] = "9876543210"
+        auth_state["session_id"] = ""
+        r = client.post('/api/historical', json={"token": 26000, "from_date": "2026-03-01", "to_date": "2026-03-02"})
+        assert r.status_code == 401, f"Historical without session_id must return 401, got {r.status_code}"
+
+        # Expired JWT detection in status, login_auto, and historical
+        auth_state["api_key"] = expired_jwt
+        auth_state["session_id"] = "S1"
+        r = client.get('/api/auth/status')
+        assert r.get_json()["api_key_expired"] is True, "status must flag expired API key JWT"
+        r = client.post('/api/auth/login_auto', json={})
+        assert r.status_code == 401 and r.get_json().get("api_key_expired") is True
+        r = client.post('/api/historical', json={"token": 26000, "from_date": "2026-03-01", "to_date": "2026-03-02"})
+        assert r.status_code == 401 and r.get_json().get("api_key_expired") is True
+
+        # Loopback IP must not be forwarded in X-Forwarded-For / Client-IP
+        import server as _srv
+        with app.test_request_context('/api/historical', environ_base={'REMOTE_ADDR': '127.0.0.1'}):
+            from flask import request as _req
+            hdrs = _srv.get_headers({"vendor_id": "V1", "api_key": "K1", "session_id": "S1"}, req_obj=_req)
+            assert "X-Forwarded-For" not in hdrs and "Client-IP" not in hdrs, f"Loopback leaked into Choice headers: {hdrs}"
+        with app.test_request_context('/api/historical', headers={'X-Forwarded-For': '8.8.8.8'}):
+            from flask import request as _req
+            hdrs = _srv.get_headers({"vendor_id": "V1", "api_key": "K1", "session_id": "S1"}, req_obj=_req)
+            assert hdrs.get("X-Forwarded-For") == "8.8.8.8"
     finally:
         auth_state.clear()
         auth_state.update(saved_state)
@@ -491,8 +528,14 @@ def audit_mcx_contract_resolution():
     datetime.date = FrozenDate
     try:
         server.scrip_master = None
-        r = client.get('/api/scrip/resolve?symbol=GOLD')
-        assert r.status_code == 503 and r.get_json().get("loading"), "must report the master is still loading"
+        saved_wait, saved_start = server.SCRIP_MASTER_WAIT_SECONDS, server.start_scrip_master_load
+        server.SCRIP_MASTER_WAIT_SECONDS = 0
+        server.start_scrip_master_load = lambda refresh=False: None
+        try:
+            r = client.get('/api/scrip/resolve?symbol=GOLD')
+            assert r.status_code == 503 and r.get_json().get("loading"), "must report the master is still loading"
+        finally:
+            server.SCRIP_MASTER_WAIT_SECONDS, server.start_scrip_master_load = saved_wait, saved_start
         server.scrip_master = FakeMaster()
         r = client.get('/api/scrip/resolve?symbol=SILVER')
         assert r.status_code == 200, r.get_data(as_text=True)
@@ -589,6 +632,11 @@ def audit_strike_price_lookup():
         assert r.status_code == 200, "cash segment 1 must map to NSE F&O"
         r = client.get('/api/scrip/chain?symbol=TCS&segment=2')
         assert r.status_code == 404
+
+        # Preset index search (SENSEX Token 1) stays discoverable alongside ScripMaster rows
+        r = client.get('/api/scrip/search?query=SENSEX')
+        assert r.status_code == 200
+        assert any(item["symbol"] == "SENSEX" and item["token"] == 1 for item in r.get_json()["results"])
     finally:
         datetime.date = real_date
         server.scrip_master = saved
@@ -599,6 +647,100 @@ def audit_strike_price_lookup():
         assert needle in html, f"{needle} missing from the page"
     print("PASS: strike price + expiry + CE/PE resolve to the right token in every derivatives segment.")
 
+
+def audit_scrip_master_loading():
+    """The contract list must load on demand (serverless), index by symbol and
+    fall back to a cached copy when Choice cannot be reached."""
+    import server
+    import tempfile
+    header = ",".join(["Exchange", "Segment", "ISIN", "Token", "UnderlyingToken", "Symbol", "SecName", "SecDesc",
+                       "Series", "Instrument", "Expiry", "OptionType", "StrikePrice", "PriceDivisor", "MarketLot",
+                       "PriceTick", "LowPriceRange", "HighPriceRange", "FaceValue", "PriceUnit", "QtyUnit",
+                       "DeliveryUnit", "MaxOrderLots", ""])
+    lines = [header]
+    lines.append("NSE,1,INE002A01018,2885,0,RELIANCE,RELIANCE INDUSTRIES,RELIANCE,EQ,      ,,  ,0,100,1,5,0,0,10,,,,1,")
+    for i in range(3000):  # big enough to pass the 100 KB cache-size check
+        strike = 2000000 + i * 5000
+        lines.append(f"NFO,2,,{70000 + i},26000,NIFTY,NIFTY|15DEC26|{strike}|CE,NIFTY 15DEC26 CE,XX,OPTIDX,15DEC26,CE,{strike},100,65,5,0,0,0,,,,1,")
+    lines.append("NFO,2,,58875,26000,NIFTY,NIFTY|15DEC26,NIFTY 15DEC26 FUT,XX,FUTIDX,15DEC26,XX,-1,100,65,5,0,0,0,,,,1,")
+    csv_text = "\n".join(lines) + "\n"
+
+    master = server.ChoiceScripMaster()
+    rows = master._parse_text(csv_text)
+    assert len(rows) == 3002 and rows[0]["Symbol"] == "RELIANCE" and "ISIN" not in rows[0], "compact parse"
+    master._use(rows, "08Dec2026")
+    assert len(master.by_symbol[("2", "NIFTY")]) == 3001, "futures/options indexed by (segment, symbol)"
+    assert ("1", "RELIANCE") not in master.by_symbol, "cash rows are not indexed"
+    assert not master.is_stale()
+
+    # A request with no list loaded downloads it itself (as on Vercel), once,
+    # even when several requests arrive together.
+    calls = []
+
+    class FakeDownload(server.ChoiceScripMaster):
+        def fetch(self):
+            calls.append(1)
+            time.sleep(0.3)
+            self._use(self._parse_text(csv_text), "08Dec2026")
+            return True
+
+    saved = (server.scrip_master, server.ChoiceScripMaster, server.SCRIP_MASTER_WAIT_SECONDS)
+    server.scrip_master = None
+    server.ChoiceScripMaster = FakeDownload
+    server.SCRIP_MASTER_WAIT_SECONDS = 10
+    real_date = datetime.date
+
+    class FrozenDate(real_date):
+        @classmethod
+        def today(cls):
+            return real_date(2026, 12, 8)
+    datetime.date = FrozenDate
+    try:
+        import threading as _th
+        client = app.test_client()
+        codes = []
+        workers = [_th.Thread(target=lambda: codes.append(client.get('/api/scrip/chain?symbol=NIFTY&segment=2').status_code))
+                   for _ in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(15)
+        assert codes == [200] * 4, f"requests must wait for the list instead of failing: {codes}"
+        assert len(calls) == 1, f"one download for concurrent requests, got {len(calls)}"
+        r = client.get('/api/scrip/status')
+        body = r.get_json()
+        assert r.status_code == 200 and body["loaded"] and body["contracts"] == 3002, body
+        r = client.get('/api/scrip/contract?symbol=NIFTY&segment=2&type=FUT&expiry=2026-12-15')
+        assert r.status_code == 200 and r.get_json()["result"]["token"] == 58875, r.get_data(as_text=True)
+    finally:
+        datetime.date = real_date
+        server.scrip_master, server.ChoiceScripMaster, server.SCRIP_MASTER_WAIT_SECONDS = saved
+
+    # Choice unreachable: fall back to the newest cached copy on disk.
+    folder = tempfile.mkdtemp()
+    saved_tmp = tempfile.gettempdir
+    saved_dl = server.ChoiceScripMaster._download
+    try:
+        tempfile.gettempdir = lambda: folder
+        with open(os.path.join(folder, "choice_scrip_master_01Dec2026.csv"), "w", encoding="utf-8") as f:
+            f.write(csv_text)
+
+        def offline(self, url):
+            raise server.requests.ConnectionError("offline")
+        server.ChoiceScripMaster._download = offline
+        saved_sleep = server.time.sleep
+        server.time.sleep = lambda s: None
+        try:
+            m = server.ChoiceScripMaster()
+            assert m.fetch() and m.from_stale_cache and m.loaded_date == "01Dec2026", "stale cache fallback"
+            assert m.is_stale(), "a stale copy must be refreshed later"
+        finally:
+            server.time.sleep = saved_sleep
+    finally:
+        tempfile.gettempdir = saved_tmp
+        server.ChoiceScripMaster._download = saved_dl
+    print("PASS: contract list loads on demand, once, indexed, with an offline fallback.")
+
 if __name__ == "__main__":
     audit_html_dom()
     audit_simulation_algorithms()
@@ -608,6 +750,7 @@ if __name__ == "__main__":
     audit_multi_target_simultaneous_fill()
     audit_mcx_contract_resolution()
     audit_strike_price_lookup()
+    audit_scrip_master_loading()
     print("\n==================================================")
     print("🎉 DEEP SYSTEM AUDIT COMPLETE — ALL CHECKS PASSED!")
     print("==================================================")
