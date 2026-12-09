@@ -1665,13 +1665,17 @@
 
   function processTargets(b,c){
     const blocked=new Set();
-    let latestTarget=NaN;
+    let latestTarget=NaN,gapped=false;
     for(const p of [...positions]){
       const target=p.side==='buy'?p.entry+c.square:p.entry-c.square;
       const hit=p.side==='buy'?b.h>=target:b.l<=target;
       if(hit){
-        latestTarget = Number.isNaN(latestTarget) ? target : (c.dir === 'buy' ? Math.max(latestTarget, target) : Math.min(latestTarget, target));
-        closeOne(p,target,b,'STEP SQUARE-OFF',c);
+        // A gap past the target (e.g. the next day's open in carry forward)
+        // never traded at the target, so the exit fills at the open instead.
+        const gap=p.side==='buy'?b.o>target:b.o<target,fill=gap?b.o:target;
+        gapped=gapped||gap;
+        latestTarget = Number.isNaN(latestTarget) ? fill : (c.dir === 'buy' ? Math.max(latestTarget, fill) : Math.min(latestTarget, fill));
+        closeOne(p,fill,b,gap?'GAP SQUARE-OFF @ OPEN':'STEP SQUARE-OFF',c);
       }
     }
     if(Number.isFinite(latestTarget)){
@@ -1681,7 +1685,7 @@
       while(positions.some(p=>levelKey(p.entry)===levelKey(chase)))chase=c.dir==='buy'?chase-c.step:chase+c.step;
       blocked.add(levelKey(chase));
       queueLevel(chase);
-      $('appStatus').textContent=`SQUARE-OFF ${fmt(latestTarget)} · NEXT ${c.dir==='buy'?'BUY':'SHORT'} ${fmt(chase)}`;
+      $('appStatus').textContent=`${gapped?'GAP SQUARE-OFF @ OPEN':'SQUARE-OFF'} ${fmt(latestTarget)} · NEXT ${c.dir==='buy'?'BUY':'SHORT'} ${fmt(chase)}`;
     }
     return blocked;
   }

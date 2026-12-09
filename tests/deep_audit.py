@@ -73,6 +73,38 @@ def audit_simulation_algorithms():
     assert empty_res['win_rate'] == 0.0
     assert empty_res['recovery_factor'] == 0.0
     assert empty_res['return_on_capital'] == 0.0
+
+    # Test Case D: Gap-up through the buy target (carry forward, next-day open).
+    # Two lots bought at 100 and 95, target 75 points. The next day opens at
+    # 200, above both targets (175, 170): both lots must exit at the open, not
+    # at their 75-point levels, and the next buy is the open minus the step.
+    gap_cfg = {'dir': 'buy', 'step': 5.0, 'square': 75.0, 'per_qty': 50, 'total_qty': 100, 'max_lots': 2, 'cost': 0.0}
+    gap_up = [
+        {'dt': datetime.datetime(2026, 3, 2, 15, 29), 'o': 101.0, 'h': 101.0, 'l': 94.0, 'c': 96.0, 'v': 1000},
+        {'dt': datetime.datetime(2026, 3, 3, 9, 15), 'o': 200.0, 'h': 205.0, 'l': 199.0, 'c': 204.0, 'v': 1000},
+    ]
+    res_gap = run_engine(gap_up, gap_cfg, anchor=100.0)
+    exits = sorted((t['entry'], t['exit'], t['reason']) for t in res_gap['trades'])
+    assert exits == [(95.0, 200.0, 'GAP SQUARE-OFF @ OPEN'), (100.0, 200.0, 'GAP SQUARE-OFF @ OPEN')], exits
+    assert sum(t['gross'] for t in res_gap['trades']) == (200 - 100) * 50 + (200 - 95) * 50
+
+    # Test Case E: Gap-down through the short cover target.
+    gap_cfg_short = dict(gap_cfg, dir='short')
+    gap_down = [
+        {'dt': datetime.datetime(2026, 3, 2, 15, 29), 'o': 99.0, 'h': 106.0, 'l': 99.0, 'c': 104.0, 'v': 1000},
+        {'dt': datetime.datetime(2026, 3, 3, 9, 15), 'o': 0.5, 'h': 1.0, 'l': 0.2, 'c': 0.8, 'v': 1000},
+    ]
+    res_gd = run_engine(gap_down, gap_cfg_short, anchor=100.0)
+    exits = sorted((t['entry'], t['exit'], t['reason']) for t in res_gd['trades'])
+    assert exits == [(100.0, 0.5, 'GAP SQUARE-OFF @ OPEN'), (105.0, 0.5, 'GAP SQUARE-OFF @ OPEN')], exits
+
+    # Test Case F: No gap -- the open is short of the target, so it still fills
+    # at the 75-point level intraday.
+    no_gap = [gap_up[0], dict(gap_up[1], o=150.0, h=180.0, l=149.0, c=178.0)]
+    res_ng = run_engine(no_gap, gap_cfg, anchor=100.0)
+    exits = sorted((t['entry'], t['exit'], t['reason']) for t in res_ng['trades'])
+    assert exits == [(95.0, 170.0, 'STEP SQUARE-OFF'), (100.0, 175.0, 'STEP SQUARE-OFF')], exits
+    print("PASS: Gap-up / gap-down square-offs fill at the open; normal exits at the target.")
     print("PASS: Mathematical models, order matching, and zero-division fallbacks verified.")
 
 def run_engine(candles, config, anchor=100.0):
@@ -122,11 +154,14 @@ def run_engine(candles, config, anchor=100.0):
             target = p['entry'] + config['square'] if p['side'] == 'buy' else p['entry'] - config['square']
             hit = b['h'] >= target if p['side'] == 'buy' else b['l'] <= target
             if hit:
+                # A gap past the target never traded there: fill at the open.
+                gap = b['o'] > target if p['side'] == 'buy' else b['o'] < target
+                fill = b['o'] if gap else target
                 if latest_target is None:
-                    latest_target = target
+                    latest_target = fill
                 else:
-                    latest_target = max(latest_target, target) if config['dir'] == 'buy' else min(latest_target, target)
-                close_one(p, target, b, 'STEP SQUARE-OFF')
+                    latest_target = max(latest_target, fill) if config['dir'] == 'buy' else min(latest_target, fill)
+                close_one(p, fill, b, 'GAP SQUARE-OFF @ OPEN' if gap else 'STEP SQUARE-OFF')
         if latest_target is not None:
             last_square_off = latest_target
             pending_levels = []
