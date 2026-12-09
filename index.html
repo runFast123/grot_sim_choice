@@ -391,6 +391,8 @@
               <ul>
                 <li>No square-off at day end: positions carry to the next day (CNC for cash, NRML for F&amp;O / MCX).</li>
                 <li>Overnight cash trades pay delivery charges.</li>
+                <li>Start time: the replay begins at this time on the trading date, and new entries each day wait for it. Carried positions can still square off from the open.</li>
+                <li>Square-off time is not used.</li>
                 <li>Cash shorts still close each day.</li>
                 <li>Positions open at the last bar count as unrealised P&amp;L.</li>
               </ul>
@@ -584,7 +586,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   window.$ = $;
-  let allBars=[], sessionBars=[], dates=[], idx=0, timer=null, positions=[], pendingLevels=[], trades=[], prepared=false, strategyStopped=false, tradingPaused=false, sessionStartRealised=0, anchorPrice=0, benchmarkAnchor=0, lastSquareOffPrice=NaN, maxQtyUsed=0, cumulativeEntryQty=0, equityHistory=[], grotPeak=0, onePeak=0, maxGrotDD=0, maxOneDD=0, worstGrot=0, worstOne=0, peakCapital=0;
+  let allBars=[], sessionBars=[], dates=[], idx=0, timer=null, positions=[], pendingLevels=[], trades=[], prepared=false, strategyStopped=false, tradingPaused=false, sessionStartRealised=0, anchorPrice=0, benchmarkAnchor=0, lastSquareOffPrice=NaN, anchorPending=false, maxQtyUsed=0, cumulativeEntryQty=0, equityHistory=[], grotPeak=0, onePeak=0, maxGrotDD=0, maxOneDD=0, worstGrot=0, worstOne=0, peakCapital=0;
   let activeTab = 'choice';
   let activeSymbol = 'NIFTY';
 
@@ -1313,7 +1315,9 @@
     }
   });
 
-  function setSelectionUI(){const m=$('selectionMode').value,multi=m==='date'||m==='onward'||m==='carry';$('tradeDate').disabled=!allBars.length||m==='time';$('startTime').disabled=multi;$('endTime').disabled=multi;if($('carryInfo')){$('carryInfo').style.display=m==='carry'?'':'none';if(m!=='carry')setInfoTip($('carryInfo'),false);}}
+  // Carry forward uses Start time (entries wait for it each day) but has no
+  // day-end square-off, so only Square-off time stays locked there.
+  function setSelectionUI(){const m=$('selectionMode').value,multi=m==='date'||m==='onward'||m==='carry';$('tradeDate').disabled=!allBars.length||m==='time';$('startTime').disabled=m==='date'||m==='onward';$('endTime').disabled=multi;if($('carryInfo')){$('carryInfo').style.display=m==='carry'?'':'none';if(m!=='carry')setInfoTip($('carryInfo'),false);}}
   // ⓘ buttons: hover or click shows the explanation; Esc or a click elsewhere closes it.
   function setInfoTip(wrap,open){if(!wrap)return;wrap.classList.toggle('open',open);const b=wrap.querySelector('.info-btn');if(b)b.setAttribute('aria-expanded',open?'true':'false');}
   document.querySelectorAll('.info-wrap').forEach(w=>{
@@ -1565,7 +1569,8 @@
     sessionBars = allBars.filter(b => {
       const d = dateKey(b.dt), t = timeKey(b.dt);
       if (c.selection === 'date') return d === day;
-      if (c.selection === 'onward' || c.selection === 'carry') return d >= day;
+      if (c.selection === 'onward') return d >= day;
+      if (c.selection === 'carry') return d > day || (d === day && t >= c.start);
       if (c.selection === 'time') return t >= c.start && t <= c.end;
       return d === day && t >= c.start && t <= c.end;
     });
@@ -1590,6 +1595,7 @@
     strategyStopped = false;
     sessionStartRealised = 0;
     lastSquareOffPrice = NaN;
+    anchorPending = false;
     maxQtyUsed = 0;
     cumulativeEntryQty = 0;
     equityHistory = [];
@@ -1626,14 +1632,14 @@
   function avgPrice(){const q=netQty();return q?positions.reduce((s,p)=>s+p.entry*p.qty,0)/q:NaN;}
   function openPnl(price){return positions.reduce((s,p)=>s+(price-p.entry)*(p.side==='buy'?1:-1)*p.qty,0);}
   
-  function addEntry(level,b,c){
+  function addEntry(level,b,c,gap=false){
     const room=c.totalQty-netQty(),qty=c.perQty;
     if(room<qty||positions.some(p=>levelKey(p.entry)===levelKey(level)))return false;
-    positions.push({side:c.dir,entry:level,entryTime:b.dt,qty,level});
+    positions.push({side:c.dir,entry:level,entryTime:b.dt,qty,level,gap});
     cumulativeEntryQty+=qty;
     maxQtyUsed=Math.max(maxQtyUsed,netQty());
     queueLevel(c.dir==='buy'?level-c.step:level+c.step);
-    $('appStatus').textContent=`${c.dir==='buy'?'BUY':'SHORT'} ${qty} @ ${fmt(level)}`;
+    $('appStatus').textContent=`${c.dir==='buy'?'BUY':'SHORT'} ${qty} @ ${fmt(level)}${gap?' (gap, filled at open)':''}`;
     return true;
   }
 
@@ -1690,7 +1696,11 @@
     return blocked;
   }
 
-  function processEntries(b,c,blocked){
+  // resting = levels that were already waiting before this bar opened. If the
+  // bar opens past one (gap-down for a buy, gap-up for a short) the market never
+  // traded at that level, so the lot fills at the open and the ladder carries
+  // on from that fill. Levels set during this bar fill at the level as before.
+  function processEntries(b,c,blocked,resting=new Set()){
     let safety=0;
     while(netQty()+c.perQty<=c.totalQty&&safety++<c.maxLots*3){
       pendingLevels=pendingLevels.filter(level=>!positions.some(p=>levelKey(p.entry)===levelKey(level)));
@@ -1698,7 +1708,8 @@
       const i=pendingLevels.findIndex(level=>!blocked.has(levelKey(level))&&(c.dir==='buy'?b.l<=level:b.h>=level));
       if(i<0)break;
       const level=pendingLevels.splice(i,1)[0];
-      if(!addEntry(level,b,c))break;
+      const gap=resting.has(levelKey(level))&&(c.dir==='buy'?b.o<level:b.o>level);
+      if(!addEntry(gap?b.o:level,b,c,gap))break;
     }
   }
 
@@ -1709,13 +1720,18 @@
   function step(){
     if(!prepared||idx>=sessionBars.length){stop();return;}
     const c=config(),b=sessionBars[idx],newDay=idx===0||dateKey(sessionBars[idx-1].dt)!==dateKey(b.dt);
+    // Carry forward: no new entries before the start time on any day.
+    const beforeStart=c.selection==='carry'&&timeKey(b.dt)<c.start;
+    let marketAnchor=false;
+    const anchorHere=()=>{anchorPrice=c.source==='market'?b.c:c.startPrice;resetLadder();marketAnchor=c.source==='market';anchorPending=false;};
     if(idx===0||newDay){
       // Positions carried from yesterday keep their ladder: re-anchoring at
       // today's open would add a fresh entry on top of the carried book.
       const carrying=idx>0&&positions.length>0;
+      anchorPending=false;
       if(!carrying){
-        anchorPrice=c.source==='market'?b.c:c.startPrice;
-        resetLadder();
+        if(beforeStart){pendingLevels=[];anchorPending=true;}
+        else anchorHere();
       }
       if(idx>0){
         strategyStopped=false;
@@ -1723,7 +1739,12 @@
         // start the day at yesterday's closing value.
         sessionStartRealised=realisedNet()+(carrying?openPnl(sessionBars[idx-1].c):0);
       }
+    }else if(anchorPending&&!beforeStart&&!positions.length){
+      anchorHere();
     }
+    // A market anchor is set at this bar's close, so it was never resting at the open.
+    const resting=new Set(pendingLevels.map(levelKey));
+    if(marketAnchor)resting.delete(levelKey(anchorPrice));
     const blocked=processTargets(b,c),
           sessionPnl=realisedNet()-sessionStartRealised+openPnl(b.c),
           lastBar=idx===sessionBars.length-1,
@@ -1747,8 +1768,8 @@
       else if(positions.length)$('appStatus').textContent=`${lastBar?'END':'DAY END'} · ${netQty()} qty carried forward (delivery)`;
     }else if(lastBar||intradayDayEnd||selectedTimeEnd){
       if(positions.length)closeAll(b,lastBar?'FINAL EXIT':'TIME EXIT',c);
-    }else if(!strategyStopped && !tradingPaused){
-      processEntries(b,c,blocked);
+    }else if(!strategyStopped && !tradingPaused && !beforeStart){
+      processEntries(b,c,blocked,resting);
     }
     recordMetrics(b,c);
     updateData();

@@ -105,6 +105,25 @@ def audit_simulation_algorithms():
     exits = sorted((t['entry'], t['exit'], t['reason']) for t in res_ng['trades'])
     assert exits == [(95.0, 170.0, 'STEP SQUARE-OFF'), (100.0, 175.0, 'STEP SQUARE-OFF')], exits
     print("PASS: Gap-up / gap-down square-offs fill at the open; normal exits at the target.")
+
+    # Test Case G: Entry gaps. A buy level of 95 is resting overnight; the next
+    # day opens at 80, so the lot fills at 80 (never traded at 95) and the
+    # ladder continues from that fill (next buy 75), not from 90.
+    entry_gap = [
+        {'dt': datetime.datetime(2026, 3, 2, 15, 29), 'o': 101.0, 'h': 101.0, 'l': 99.0, 'c': 100.0, 'v': 1000},
+        {'dt': datetime.datetime(2026, 3, 3, 9, 15), 'o': 80.0, 'h': 82.0, 'l': 78.0, 'c': 81.0, 'v': 1000},
+    ]
+    res_eg = run_engine(entry_gap, dict(gap_cfg, total_qty=150, max_lots=3), anchor=100.0)
+    assert [(p['entry'], p['gap']) for p in res_eg['positions']] == [(100.0, False), (80.0, True)], res_eg['positions']
+
+    # Test Case H: Short entry gap-up. Short level 105 resting; opens at 120.
+    entry_gap_s = [
+        {'dt': datetime.datetime(2026, 3, 2, 15, 29), 'o': 99.0, 'h': 101.0, 'l': 99.0, 'c': 100.0, 'v': 1000},
+        {'dt': datetime.datetime(2026, 3, 3, 9, 15), 'o': 120.0, 'h': 122.0, 'l': 118.0, 'c': 121.0, 'v': 1000},
+    ]
+    res_egs = run_engine(entry_gap_s, dict(gap_cfg_short, total_qty=150, max_lots=3), anchor=100.0)
+    assert [(p['entry'], p['gap']) for p in res_egs['positions']] == [(100.0, False), (120.0, True)], res_egs['positions']
+    print("PASS: Gap-down buy / gap-up short entries fill at the open and the ladder chains from the fill.")
     print("PASS: Mathematical models, order matching, and zero-division fallbacks verified.")
 
 def run_engine(candles, config, anchor=100.0):
@@ -126,13 +145,13 @@ def run_engine(candles, config, anchor=100.0):
         if not any(level_key(x) == key for x in pending_levels) and not any(level_key(p['entry']) == key for p in positions):
             pending_levels.append(lvl)
 
-    def add_entry(level, b):
+    def add_entry(level, b, gap=False):
         nonlocal max_qty_used, cumulative_qty, peak_capital
         room = config['total_qty'] - net_qty()
         qty = config['per_qty']
         if room < qty or any(level_key(p['entry']) == level_key(level) for p in positions):
             return False
-        positions.append({'side': config['dir'], 'entry': level, 'entry_time': b['dt'], 'qty': qty, 'level': level})
+        positions.append({'side': config['dir'], 'entry': level, 'entry_time': b['dt'], 'qty': qty, 'level': level, 'gap': gap})
         cumulative_qty += qty
         max_qty_used = max(max_qty_used, net_qty())
         curr_cap = sum(p['entry'] * p['qty'] for p in positions)
@@ -172,7 +191,7 @@ def run_engine(candles, config, anchor=100.0):
             queue_level(chase)
         return blocked
 
-    def process_entries(b, blocked):
+    def process_entries(b, blocked, resting=frozenset()):
         safety = 0
         while net_qty() + config['per_qty'] <= config['total_qty'] and safety < config['max_lots'] * 3:
             safety += 1
@@ -186,12 +205,15 @@ def run_engine(candles, config, anchor=100.0):
             if target_lvl is None:
                 break
             pending_levels.remove(target_lvl)
-            if not add_entry(target_lvl, b):
+            # A level resting before the bar opened that the open gapped past fills at the open.
+            gap = level_key(target_lvl) in resting and (b['o'] < target_lvl if config['dir'] == 'buy' else b['o'] > target_lvl)
+            if not add_entry(b['o'] if gap else target_lvl, b, gap):
                 break
 
     for b in candles:
+        resting = {level_key(x) for x in pending_levels}
         blocked = process_targets(b)
-        process_entries(b, blocked)
+        process_entries(b, blocked, resting)
         cur_grot = sum(t['net'] for t in trades) + open_pnl(b['c'])
         grot_peak = max(grot_peak, cur_grot)
         max_grot_dd = max(max_grot_dd, grot_peak - cur_grot)

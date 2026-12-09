@@ -32,13 +32,13 @@ def run_simulation_logic_test():
         if not any(level_key(x) == key for x in pending_levels) and not any(level_key(p['entry']) == key for p in positions):
             pending_levels.append(lvl)
 
-    def add_entry(level, b):
+    def add_entry(level, b, gap=False):
         nonlocal max_qty_used, cumulative_qty
         room = config['total_qty'] - net_qty()
         qty = config['per_qty']
         if room < qty or any(level_key(p['entry']) == level_key(level) for p in positions):
             return False
-        positions.append({'side': config['dir'], 'entry': level, 'entry_time': b['dt'], 'qty': qty, 'level': level})
+        positions.append({'side': config['dir'], 'entry': level, 'entry_time': b['dt'], 'qty': qty, 'level': level, 'gap': gap})
         cumulative_qty += qty
         max_qty_used = max(max_qty_used, net_qty())
         queue_level(level - config['step'] if config['dir'] == 'buy' else level + config['step'])
@@ -76,7 +76,7 @@ def run_simulation_logic_test():
             queue_level(chase)
         return blocked
 
-    def process_entries(b, blocked):
+    def process_entries(b, blocked, resting=frozenset()):
         safety = 0
         while net_qty() + config['per_qty'] <= config['total_qty'] and safety < config['max_lots'] * 3:
             safety += 1
@@ -90,12 +90,15 @@ def run_simulation_logic_test():
             if target_lvl is None:
                 break
             pending_levels.remove(target_lvl)
-            if not add_entry(target_lvl, b):
+            # A level resting before the bar opened that the open gapped past fills at the open.
+            gap = level_key(target_lvl) in resting and (b['o'] < target_lvl if config['dir'] == 'buy' else b['o'] > target_lvl)
+            if not add_entry(b['o'] if gap else target_lvl, b, gap):
                 break
 
     for b in sample_bars:
+        resting = {level_key(x) for x in pending_levels}
         blocked = process_targets(b)
-        process_entries(b, blocked)
+        process_entries(b, blocked, resting)
 
     assert len(trades) > 0, "Should have executed at least one trade"
     assert max_qty_used <= config['total_qty'], "Quantity limit exceeded"
