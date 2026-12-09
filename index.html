@@ -184,6 +184,22 @@
     tbody tr:last-child td, tbody tr:last-child th {border-bottom:none}
     .table-empty{color:var(--text-dim);font-style:normal;text-align:center;padding:24px 12px;font-family:var(--font-sans)}
     .note{font-size:11px;color:var(--text-dim);line-height:1.55;margin-top:10px}
+    .label-row{display:flex;align-items:center;gap:6px}
+    .label-row label{margin-right:0}
+    .info-wrap{position:relative;display:inline-flex;margin:8px 0 5px}
+    .info-btn{width:16px;height:16px;min-height:0;padding:0;border-radius:50%;border:1px solid var(--blue-border);background:var(--blue-bg);color:var(--blue);font:italic 700 10px/1 Georgia,serif;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+    .info-btn:hover,.info-btn[aria-expanded="true"]{background:var(--blue);color:#fff}
+    .info-btn:focus-visible{outline:2px solid var(--border-focus);outline-offset:2px}
+    .info-pop{display:none;position:absolute;z-index:50;top:22px;left:-8px;width:250px;padding:10px 12px;background:#fff;border:1px solid var(--border);border-radius:var(--radius-md);box-shadow:var(--shadow-lg);font-size:11px;line-height:1.5;color:var(--text-muted);font-weight:400}
+    .info-pop strong{display:block;color:var(--text);font-size:11.5px;margin-bottom:4px}
+    .info-pop ul{margin:0;padding-left:16px}
+    .info-pop li{margin:2px 0}
+    .info-wrap.open .info-pop,.info-wrap:hover .info-pop{display:block}
+    .info-wrap.align-right .info-pop{left:auto;right:-8px}
+    .section-title .info-wrap{margin:0}
+    .section-title .info-pop{text-transform:none;letter-spacing:0;font-weight:400}
+    .title-with-info{display:inline-flex;align-items:center;gap:6px}
+    .note:empty{display:none}
     .advanced-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:16px}
     .metric{background:#FFFFFF;border:1px solid var(--border);border-radius:var(--radius-md);padding:12px 14px;box-shadow:var(--shadow-sm);transition:all .15s ease}
     .metric:hover{border-color:#CBD5E1;transform:translateY(-1px);box-shadow:var(--shadow-md)}
@@ -273,7 +289,7 @@
       <!-- Choice API Section -->
       <div id="choiceControls">
         <div class="autocomplete-wrap">
-          <label for="symbolInput">Symbol</label>
+          <div class="label-row"><label for="symbolInput">Symbol</label><span class="info-wrap"><button type="button" class="info-btn" aria-label="How to pick a contract" aria-expanded="false" aria-controls="symbolInfo">i</button><div class="info-pop" id="symbolInfo" role="tooltip"><strong>Picking a contract</strong><ul><li>Pick a symbol, then the exchange segment.</li><li>For F&amp;O, MCX and currency choose Future / Call / Put, then the expiry and strike price.</li><li>The contract token is looked up for you.</li></ul></div></span></div>
           <input id="symbolInput" type="text" placeholder="Search NIFTY, RELIANCE, TCS..." value="NIFTY 50" autocomplete="off">
           <div class="autocomplete-list" id="symbolList"></div>
         </div>
@@ -324,7 +340,7 @@
           </div>
         </div>
         <input id="apiToken" type="hidden" value="26000">
-        <div class="note" id="symbolNote">Pick a symbol, then the segment. For F&amp;O, MCX and currency choose Future / Call / Put, the expiry and the strike price — the contract is looked up for you.</div>
+        <div class="note" id="symbolNote"></div>
         <div class="row">
           <div>
             <label for="apiResolution">Timeframe</label>
@@ -366,26 +382,38 @@
       </div>
 
       <div class="section" style="margin-top:10px">
-        <label for="selectionMode">Replay window</label>
+        <div class="label-row">
+          <label for="selectionMode">Replay window</label>
+          <span class="info-wrap" id="carryInfo" style="display:none">
+            <button type="button" class="info-btn" aria-label="What is delivery carry forward?" aria-expanded="false" aria-controls="carryNote">i</button>
+            <div class="info-pop" id="carryNote" role="tooltip">
+              <strong>Delivery carry forward</strong>
+              <ul>
+                <li>No square-off at day end: positions carry to the next day (CNC for cash, NRML for F&amp;O / MCX).</li>
+                <li>Overnight cash trades pay delivery charges.</li>
+                <li>Cash shorts still close each day.</li>
+                <li>Positions open at the last bar count as unrealised P&amp;L.</li>
+              </ul>
+            </div>
+          </span>
+        </div>
         <select id="selectionMode">
           <option value="both" selected>Selected date + session time</option>
           <option value="date">Selected date only (Full day)</option>
           <option value="onward">Selected date onward (Multi-day)</option>
           <option value="time">Same time on all dates</option>
-          <option value="carry">Delivery carry forward (Multi-day, no intraday square-off)</option>
+          <option value="carry">Delivery carry forward (Multi-day)</option>
         </select>
-        <div class="note" id="carryNote" style="display:none">Open positions are not squared off at day end: they carry to the next trading day (CNC delivery for cash, NRML for F&amp;O / MCX). Overnight cash trades are charged at delivery rates. Short positions in cash are still squared off each day, because they cannot be held overnight. Positions still open at the last bar stay open and count as unrealised P&amp;L.</div>
         <label for="tradeDate">Trading date</label>
         <select id="tradeDate" disabled><option>Fetch candles first</option></select>
       </div>
     </div>
     <div class="section">
-      <div class="section-title">2 · GROT ladder <span class="section-kicker">Entries chase the last square-off</span></div>
+      <div class="section-title"><span class="title-with-info">2 · GROT ladder <span class="info-wrap"><button type="button" class="info-btn" aria-label="How the ladder chases" aria-expanded="false" aria-controls="ladderInfo">i</button><div class="info-pop" id="ladderInfo" role="tooltip"><strong>Entries chase the exit</strong><ul><li>After every square-off the next entry is set from the exit price.</li><li>Buy: next entry = Exit − Grid step.</li><li>Short: next entry = Exit + Grid step.</li></ul></div></span></span><span class="section-kicker">Entries chase the last square-off</span></div>
       <div class="row"><div><label for="direction">Direction</label><select id="direction"><option value="buy">Buy</option><option value="short">Short</option></select></div><div><label for="startTime">Start time</label><input id="startTime" type="time" value="09:30"></div></div>
       <div class="row"><div><label for="endTime">Square-off time</label><input id="endTime" type="time" value="15:15"></div><div><label for="speed">Replay speed</label><select id="speed"><option value="1200">1×</option><option value="600">2×</option><option value="250" selected>5×</option><option value="100">10×</option><option value="20">50×</option></select></div></div>
       <div class="row"><div><label for="startPrice">Start price</label><input id="startPrice" type="number" min="0" step="0.05" value="0"></div><div><label for="priceSource">Price source</label><select id="priceSource"><option value="market">Market at start</option><option value="custom">Use start price</option></select></div></div>
       <div class="row"><div><label for="gridStep">Grid step</label><input id="gridStep" type="number" min="0.01" step="0.05" value="5"></div><div><label for="squarePoints">Square-off points</label><input id="squarePoints" type="number" min="0.01" step="0.05" value="5"></div></div>
-      <div class="note">After every square-off, the next entry chases the exit: Buy = Exit − Step; Short = Exit + Step.</div>
     </div>
     <div class="section">
       <div class="section-title">3 · Quantity &amp; risk</div>
@@ -496,13 +524,12 @@
         <div class="table-wrap" style="max-height:260px"><table><thead><tr><th>#</th><th>Side</th><th>Entry</th><th>Exit</th><th>Qty</th><th>P&L</th><th>Reason</th></tr></thead><tbody id="tradeLog"><tr><td colspan="7" class="table-empty">No completed trades yet. Square-offs appear here during replay.</td></tr></tbody></table></div>
       </div>
       <div class="panel" style="display:flex;flex-direction:column">
-        <div class="section-title">GROT vs one-time entry</div>
+        <div class="section-title"><span class="title-with-info">GROT vs one-time entry <span class="info-wrap align-right"><button type="button" class="info-btn" aria-label="How the ladder resets" aria-expanded="false" aria-controls="compareInfo">i</button><div class="info-pop" id="compareInfo" role="tooltip"><strong>Ladder reset</strong><ul><li>After every square-off the pending ladder resets from the latest square-off price.</li><li>It is not calculated from the average price.</li><li>One-time entry: the full quantity bought once at the start and held.</li></ul></div></span></span></div>
         <div class="table-wrap" style="border:none;background:transparent"><table><tbody><tr><th>Completed scalps</th><td id="sumTrades">0</td></tr><tr><th>Active GROT entries</th><td id="sumActive">0</td></tr><tr><th>Last square-off reference</th><td id="lastSquareRef">—</td></tr><tr><th>Next pending entry levels</th><td id="nextTriggers">—</td></tr><tr><th>GROT quantity cap</th><td id="sumQtyCap">0</td></tr><tr><th>Peak GROT open quantity</th><td id="sumMaxQty">0</td></tr><tr><th>Cumulative GROT bought quantity</th><td id="sumCumulativeQty">0</td></tr><tr><th>Available GROT capacity</th><td id="sumAvailableQty">0</td></tr><tr><th>Winning trades</th><td id="sumWins">0</td></tr><tr><th>Win rate</th><td id="sumWinRate">0%</td></tr><tr><th>Realised gross P&L</th><td id="sumGross" class="blue">₹0.00</td></tr><tr><th>Costs (brokerage + statutory)</th><td id="sumCosts" class="red">₹0.00</td></tr><tr><th>Realised net P&L</th><td id="sumRealisedNet">₹0.00</td></tr><tr><th>Open (unrealised) P&L</th><td id="sumOpenPnl">₹0.00</td></tr><tr><th>GROT total P&L</th><td id="sumNet">₹0.00</td></tr><tr><th>One-time entry</th><td id="oneEntry">—</td></tr><tr><th>One-time static quantity</th><td id="oneQty">0</td></tr><tr><th>One-time hold P&L</th><td id="onePnl">₹0.00</td></tr><tr><th>GROT advantage</th><td id="grotAdv">₹0.00</td></tr></tbody></table></div>
-        <div class="note" style="margin-top:auto">After every square-off, the pending ladder resets from the latest square-off price. It is not calculated from average price.</div>
       </div>
     </div>
     <div class="panel">
-      <div class="section-title">Risk &amp; scalping analytics</div>
+      <div class="section-title"><span class="title-with-info">Risk &amp; scalping analytics <span class="info-wrap"><button type="button" class="info-btn" aria-label="What the equity chart shows" aria-expanded="false" aria-controls="equityInfo">i</button><div class="info-pop" id="equityInfo" role="tooltip"><strong>Equity chart</strong><ul><li><b style="color:var(--green)">Green line</b>: GROT total equity (realised + open P&amp;L).</li><li><b style="color:var(--blue)">Blue line</b>: full quantity entered once and held.</li><li>Drawdown is measured peak-to-trough on each equity curve.</li></ul></div></span></span></div>
       <div class="advanced-grid">
         <div class="metric wide" title="Realised gross P&amp;L before costs, then the same trades after brokerage and statutory charges. Open positions are excluded — they carry no cost until they square off."><span>Gross → Net (realised)</span><strong id="mGrossNet">₹0.00 → ₹0.00</strong><span class="metric-sub" id="mGrossNetSub">No completed scalps yet</span></div>
         <div class="metric" title="Realised net as a percentage of realised gross. 100% means costs took nothing; lower means brokerage and taxes ate more of the edge."><span>Net as % of Gross</span><strong id="mCostDrag">—</strong></div>
@@ -520,7 +547,6 @@
         <div class="metric"><span>Risk Winner</span><strong id="mWinner">—</strong></div>
       </div>
       <div class="equity-wrap"><canvas id="equityChart"></canvas></div>
-      <div class="note">Green line: GROT total equity (realised + open P&L). Blue line: complete quantity entered once and held. Drawdown is measured peak-to-trough on each replay equity curve.</div>
     </div>
   </section>
 </main>
@@ -1287,7 +1313,14 @@
     }
   });
 
-  function setSelectionUI(){const m=$('selectionMode').value,multi=m==='date'||m==='onward'||m==='carry';$('tradeDate').disabled=!allBars.length||m==='time';$('startTime').disabled=multi;$('endTime').disabled=multi;if($('carryNote'))$('carryNote').style.display=m==='carry'?'':'none';}
+  function setSelectionUI(){const m=$('selectionMode').value,multi=m==='date'||m==='onward'||m==='carry';$('tradeDate').disabled=!allBars.length||m==='time';$('startTime').disabled=multi;$('endTime').disabled=multi;if($('carryInfo')){$('carryInfo').style.display=m==='carry'?'':'none';if(m!=='carry')setInfoTip($('carryInfo'),false);}}
+  // ⓘ buttons: hover or click shows the explanation; Esc or a click elsewhere closes it.
+  function setInfoTip(wrap,open){if(!wrap)return;wrap.classList.toggle('open',open);const b=wrap.querySelector('.info-btn');if(b)b.setAttribute('aria-expanded',open?'true':'false');}
+  document.querySelectorAll('.info-wrap').forEach(w=>{
+    w.querySelector('.info-btn').addEventListener('click',e=>{e.stopPropagation();const open=!w.classList.contains('open');document.querySelectorAll('.info-wrap.open').forEach(o=>setInfoTip(o,false));setInfoTip(w,open);});
+  });
+  document.addEventListener('click',e=>{document.querySelectorAll('.info-wrap.open').forEach(w=>{if(!w.contains(e.target))setInfoTip(w,false);});});
+  document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('.info-wrap.open').forEach(w=>setInfoTip(w,false));});
   setSelectionUI();
   
   $('selectionMode').addEventListener('change', () => { setSelectionUI(); if(allBars.length) prepare(); });
