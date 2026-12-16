@@ -70,6 +70,7 @@ for _key, _env in (("vendor_id", "CHOICE_VENDOR_ID"), ("api_key", "CHOICE_API_KE
     server.auth_state[_key] = os.environ.get(_env, "")
 server.auth_state["base_url"] = os.environ.get("CHOICE_BASE_URL", server.DEFAULT_BASE_URL)
 server.auth_state["logged_in"] = False
+server.auth_state["session_date"] = server.ist_today() if server.auth_state["session_id"] else ""
 server.choice_client = None
 server.load_secrets_from_file()
 server.load_session_from_file()
@@ -218,17 +219,30 @@ def run_window(local):
         set_status("Saving…")
 
         def work():
-            # Same route the web app's /admin/bootstrap page uses.
-            return requests.post(f"{local.url}/admin/bootstrap", timeout=15, json={
+            # Same route the web app's /admin/bootstrap page uses, then log in
+            # straight away so the saved credentials give a live session.
+            saved_resp = requests.post(f"{local.url}/admin/bootstrap", timeout=15, json={
                 "vendor_id": vendor, "api_key": api_key,
                 "mobile_no": mobile, "base_url": base_url})
+            if not saved_resp.ok:
+                return saved_resp, None
+            return saved_resp, requests.post(f"{local.url}/api/auth/login_auto", timeout=90, json={})
 
-        def done(resp, exc):
+        def done(result, exc):
             save_btn.state(["!disabled"])
-            if exc is None and resp is not None and resp.ok:
-                set_status("Saved. Click Open Simulator, then \U0001F511 Login / Settings → 1-Click Login.", "Ok")
+            saved_resp, login_resp = result if result else (None, None)
+            if exc is not None or saved_resp is None or not saved_resp.ok:
+                set_status(f"Could not save: {exc or saved_resp.text[:200]}", "Warn")
+                return
+            try:
+                body = login_resp.json()
+            except ValueError:
+                body = {"message": login_resp.text[:200]}
+            if login_resp.ok:
+                set_status(f"Saved and logged in for today. It logs in again automatically every "
+                           f"weekday at {server.AUTO_LOGIN_TIME} IST while this app is open.", "Ok")
             else:
-                set_status(f"Could not save: {exc or resp.text[:200]}", "Warn")
+                set_status(f"Saved, but the Choice login failed: {body.get('message', 'unknown error')}", "Warn")
 
         in_background(work, done)
 
@@ -282,6 +296,8 @@ def run_window(local):
 def main():
     local = LocalServer()
     local.start()
+    # Daily Choice login before market open (and right away if today has none).
+    server.start_auto_login_scheduler()
     if "--no-window" in sys.argv:  # headless: serve until Ctrl+C
         print(f"Open {local.url}")
         try:

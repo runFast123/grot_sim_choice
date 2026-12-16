@@ -762,9 +762,16 @@
       const res = await fetch('/api/auth/status');
       const data = await res.json();
 
+      const auto = data.auto_login || {};
+      const autoNote = auto.enabled
+        ? (auto.scheduler ? `Auto-login: weekdays ${auto.time} IST${auto.next_run ? ` · next ${auto.next_run}` : ''}` : 'Auto-login: on the first data fetch of each day')
+        : '';
       if(data.logged_in && data.has_session) {
         if ($('appStatus')) $('appStatus').textContent = `Connected (Vendor: ${data.vendor_id})`;
-        setModalAuthMsg('');
+        setModalAuthMsg(autoNote, 'ok');
+      } else if (auto.last_result === 'failed' && auto.last_error) {
+        if ($('appStatus')) $('appStatus').textContent = 'Choice auto-login failed — open Login for details';
+        setModalAuthMsg(`Automatic login failed (${auto.last_attempt || 'today'}): ${auto.last_error}${auto.next_run ? ` Next try: ${auto.next_run}.` : ''}`, 'error');
       } else {
         if ($('appStatus')) $('appStatus').textContent = data.api_key_expired
           ? `Choice API Key Expired (${data.api_key_expires_at || 'renew in Choice FinX'})`
@@ -776,7 +783,7 @@
         } else {
           // Choice issues a session per trading day, so one login each day is
           // expected. The stored API key is reused — nothing to re-enter.
-          setModalAuthMsg('Credentials stored. Choice sessions last one trading day — click above to start today’s.', '');
+          setModalAuthMsg(`Credentials stored. Choice sessions last one trading day. ${autoNote || 'Click above to start today’s.'}`, '');
         }
       }
       if (typeof setAuthUi === 'function') setAuthUi(data.logged_in && data.has_session, data.vendor_id || 'Login');

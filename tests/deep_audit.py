@@ -390,7 +390,7 @@ def audit_credential_persistence():
 
         # Today's session file
         server.SESSION_FILE = write("fresh.json", {
-            "date": _dt.date.today().isoformat(), "vendor_id": "V1", "api_key": "K1",
+            "date": server.ist_today(), "vendor_id": "V1", "api_key": "K1",
             "mobile_no": "M1", "session_id": "SESSION_NEW", "access_token": "TOKEN_NEW"
         })
         reset()
@@ -798,6 +798,206 @@ def audit_scrip_master_loading():
         server.ChoiceScripMaster._download = saved_dl
     print("PASS: contract list loads on demand, once, indexed, with an offline fallback.")
 
+def audit_session_keeping():
+    """Logins must survive a new server copy, renew themselves daily and after
+    Choice drops the session, and never fire OTP logins in a loop."""
+    print("\n==================================================")
+    print("10. AUDITING SESSION KEEPING & DAILY AUTO-LOGIN")
+    print("==================================================")
+    import base64
+    import json as _json
+    import tempfile
+    import datetime as _dt
+    from unittest import mock
+    import requests as _requests
+    import server
+
+    exp_future = _json.dumps({"UserId": "V1", "exp": 4102444800}).encode()
+    valid_jwt = "eyJhbGciOiJIUzI1NiJ9." + base64.urlsafe_b64encode(exp_future).decode().rstrip("=") + ".sig"
+    exp_past = _json.dumps({"UserId": "V1", "exp": 1577836800}).encode()
+    expired_jwt = "eyJhbGciOiJIUzI1NiJ9." + base64.urlsafe_b64encode(exp_past).decode().rstrip("=") + ".sig"
+
+    class FakeResp:
+        def __init__(self, code, body):
+            self.status_code, self._body = code, body
+            self.text = body if isinstance(body, str) else _json.dumps(body)
+        def json(self):
+            if isinstance(self._body, str):
+                raise ValueError("not json")
+            return self._body
+
+    choice = {"calls": [], "valid": set(), "issued": 0, "net_fail": 0, "chart_401": False}
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        name = url.rsplit("/", 1)[-1]
+        choice["calls"].append(name)
+        if name == "LoginTOTP":
+            if choice["net_fail"]:
+                choice["net_fail"] -= 1
+                raise _requests.ConnectionError("simulated outage")
+            return FakeResp(200, {"Status": "Success"})
+        if name == "GetClientLoginTOTP":
+            return FakeResp(200, {"Response": "123456"})
+        if name == "ValidateTOTP":
+            choice["issued"] += 1
+            sid = f"SESS{choice['issued']}"
+            choice["valid"].add(sid)
+            return FakeResp(200, {"Status": "Success", "Response": {"SessionId": sid, "AccessToken": "AT"}})
+        if name == "ChartData":
+            sid = (headers or {}).get("Authorization", "").replace("SessionId ", "")
+            if choice["chart_401"] or sid not in choice["valid"]:
+                return FakeResp(401, "Session expired")
+            return FakeResp(200, {"Status": "Success", "Response": {"PriceDivisor": 1,
+                                  "lstChartHistory": ["1000,1,2,0.5,1.5,10"]}})
+        raise AssertionError(f"unexpected Choice call {url}")
+
+    def logins():
+        return choice["calls"].count("ValidateTOTP")
+
+    tmp = tempfile.mkdtemp()
+    saved = (server.SESSION_FILE, server.SECRETS_FILE, dict(server.auth_state), dict(server.auto_login_state),
+             server._last_relogin, server._relogin_blocked_day, server.AUTO_LOGIN_RETRY_DELAYS)
+    hist = {"token": 26000, "from_date": "2026-03-01", "to_date": "2026-03-02"}
+    try:
+        server.SESSION_FILE = os.path.join(tmp, "session.json")
+        server.SECRETS_FILE = os.path.join(tmp, "secrets.json")
+        server.AUTO_LOGIN_RETRY_DELAYS = (0, 0)
+        server.auth_state.update(vendor_id="V1", api_key=valid_jwt, mobile_no="9876543210",
+                                 base_url="https://choice.test")
+        server.clear_session()
+        with mock.patch.object(server.requests, "post", fake_post):
+            # 1. 1-Click Login: secrets stay server-side, a session cookie is issued.
+            client = app.test_client()
+            r = client.post("/api/auth/login_auto", json={})
+            body = r.get_json()
+            assert r.status_code == 200 and body["logged_in"] is True, body
+            leaked = {"api_key", "session_id", "access_token", "otp"} & set(body)
+            assert not leaked and "123456" not in body["message"], f"login response leaks {leaked}"
+            assert server.SESSION_COOKIE in r.headers.get("Set-Cookie", ""), "login must set the session cookie"
+            assert "HttpOnly" in r.headers["Set-Cookie"]
+            print("PASS: 1-Click Login keeps the session id, OTP and API key on the server and sets an HttpOnly cookie.")
+
+            # 2. A new server copy (Vercel) starts with an empty memory: the cookie restores the session.
+            server.clear_session()
+            r = client.get("/api/auth/status")
+            assert r.get_json()["logged_in"] is True, "a new server copy must restore today's session from the cookie"
+            before = logins()
+            r = client.post("/api/historical", json=hist)
+            assert r.status_code == 200 and logins() == before, "restored session must fetch without a new login"
+            print("PASS: a fresh server copy restores today's session from the cookie (no new login, no logout).")
+
+            # 3. A tampered or yesterday's cookie is ignored, and yesterday's in-memory session is not 'logged in'.
+            server.clear_session()
+            forged = app.test_client()
+            forged.set_cookie(server.SESSION_COOKIE, "forged.value.sig")
+            assert forged.get("/api/auth/status").get_json()["logged_in"] is False
+            old = server._session_serializer().dumps({"sid": "SESS1", "date": "2020-01-01", "vid": "V1"})
+            stale = app.test_client()
+            stale.set_cookie(server.SESSION_COOKIE, old)
+            assert stale.get("/api/auth/status").get_json()["logged_in"] is False
+            server.auth_state.update(session_id="SESS1", session_date="2020-01-01")
+            assert server.extract_credentials({})["session_id"] == "", "yesterday's session must not be sent to Choice"
+            print("PASS: forged / previous-day cookies and an overnight in-memory session are rejected.")
+
+            # 4. First data request of the day logs in by itself.
+            server.clear_session()
+            fresh = app.test_client()
+            before = logins()
+            r = fresh.post("/api/historical", json=hist)
+            assert r.status_code == 200 and logins() == before + 1, r.get_json()
+            assert server.session_is_current()
+            print("PASS: the first candle fetch of the day logs in automatically.")
+
+            # 5. Choice drops the session mid-day: one re-login, request repeated; cooldown stops loops.
+            server._last_relogin = 0.0
+            choice["valid"].clear()
+            before = logins()
+            r = fresh.post("/api/historical", json=hist)
+            assert r.status_code == 200 and logins() == before + 1, "a 401 must trigger one re-login and a retry"
+            choice["valid"].clear()
+            r = fresh.post("/api/historical", json=hist)
+            assert r.status_code == 401 and logins() == before + 1, "re-login is rate-limited by the cooldown"
+            print("PASS: a dropped session is renewed once and the request retried; the cooldown prevents OTP loops.")
+
+            # 6. If a fresh session is rejected too (e.g. Static IP mismatch), stop re-logging in for the day.
+            server._last_relogin = 0.0
+            choice["chart_401"] = True
+            before = logins()
+            fresh.post("/api/historical", json=hist)
+            assert logins() == before + 1 and server._relogin_blocked_day == server.ist_today()
+            server._last_relogin = 0.0
+            fresh.post("/api/historical", json=hist)
+            assert logins() == before + 1, "no more re-logins once a fresh session was rejected too"
+            choice["chart_401"] = False
+            server._relogin_blocked_day = ""
+            print("PASS: a 401 that a new session cannot fix pauses automatic re-login until tomorrow.")
+
+            # 7. Network blip: retried; expired key: refused locally, no OTP sent.
+            server.clear_session()
+            choice["net_fail"] = 1
+            before = logins()
+            server.perform_login("test", attempts=3)
+            assert logins() == before + 1 and server.session_is_current(), "a transient failure must be retried"
+            server.clear_session()
+            server.auth_state["api_key"] = expired_jwt
+            calls_before = len(choice["calls"])
+            try:
+                server.perform_login("test", attempts=3)
+                raise AssertionError("expired key must fail")
+            except server.LoginError as e:
+                assert e.permanent and e.extra.get("api_key_expired")
+            assert len(choice["calls"]) == calls_before, "an expired key must not send any OTP request"
+            server.auth_state["api_key"] = valid_jwt
+            print("PASS: network failures are retried; an expired API key fails fast without sending an OTP.")
+
+            # 8. Scheduler: weekdays at the configured time, once per day, backs off and stops on permanent errors.
+            def tick(y, m, d, hh, mm):
+                server.run_scheduled_login(_dt.datetime(y, m, d, hh, mm, tzinfo=server.IST))
+            server.clear_session()
+            server.auto_login_state.update(day="", runs_today=0, last_failed_at=0.0, stop_for_today=False)
+            before = logins()
+            tick(2026, 12, 14, 8, 44)                     # Monday, before 08:45
+            assert logins() == before, "no login before the configured time"
+            assert server.auto_login_state["next_run"].startswith("Mon 14-Dec 08:45")
+            tick(2026, 12, 14, 8, 45)
+            assert logins() == before + 1, "logs in at the configured time"
+            tick(2026, 12, 14, 9, 30)
+            assert logins() == before + 1, "only once a day while the session is live"
+            assert server.auto_login_state["next_run"].startswith("Tue 15-Dec 08:45")
+            server.clear_session()
+            tick(2026, 12, 19, 10, 0)                     # Saturday
+            assert logins() == before + 1, "no login at the weekend"
+            assert server.auto_login_state["next_run"].startswith("Mon 21-Dec 08:45")
+            choice["net_fail"] = 3                          # all three tries fail
+            tick(2026, 12, 21, 8, 50)
+            st = server.auto_login_state
+            assert st["runs_today"] == 1 and st["last_failed_at"] and not st["stop_for_today"]
+            tick(2026, 12, 21, 8, 51)
+            assert st["runs_today"] == 1, "waits before retrying a failed scheduled login"
+            st["last_failed_at"] -= server.AUTO_LOGIN_RETRY_MINUTES * 60
+            tick(2026, 12, 21, 9, 6)
+            assert st["runs_today"] == 2 and server.session_is_current(), "retries after the wait and succeeds"
+            server.clear_session()
+            server.auth_state["api_key"] = expired_jwt
+            st.update(day="", runs_today=0, last_failed_at=0.0, stop_for_today=False)
+            tick(2026, 12, 22, 8, 50)
+            assert st["stop_for_today"] and st["next_run"].startswith("Wed 23-Dec 08:45")
+            assert st["last_result"] == "failed" and "expired" in st["last_error"]
+            server.auth_state["api_key"] = valid_jwt
+            print("PASS: scheduler logs in on weekdays at 08:45 IST, once a day, retries after 15 min, stops on an expired key.")
+
+            # 9. Saving a different API key drops the old account's session.
+            server.store_session("SESSX", "AT")
+            client.post("/admin/bootstrap", json={"vendor_id": "V1", "api_key": valid_jwt + "x",
+                                                  "mobile_no": "9876543210", "base_url": "https://choice.test"})
+            assert not server.session_is_current(), "a new API key must not keep the old session"
+            print("PASS: saving new credentials clears the previous session.")
+    finally:
+        (server.SESSION_FILE, server.SECRETS_FILE, auth, auto,
+         server._last_relogin, server._relogin_blocked_day, server.AUTO_LOGIN_RETRY_DELAYS) = saved
+        server.auth_state.clear(); server.auth_state.update(auth)
+        server.auto_login_state.clear(); server.auto_login_state.update(auto)
+
 if __name__ == "__main__":
     audit_html_dom()
     audit_simulation_algorithms()
@@ -808,6 +1008,7 @@ if __name__ == "__main__":
     audit_mcx_contract_resolution()
     audit_strike_price_lookup()
     audit_scrip_master_loading()
+    audit_session_keeping()
     print("\n==================================================")
     print("🎉 DEEP SYSTEM AUDIT COMPLETE — ALL CHECKS PASSED!")
     print("==================================================")

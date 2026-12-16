@@ -11,6 +11,7 @@ import tempfile
 import threading
 import html as html_lib
 import functools
+import hashlib
 import requests
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
@@ -29,6 +30,18 @@ CORS(app)
 SESSION_FILE = os.path.join(BASE_DIR, ".choice_session.json")
 SECRETS_FILE = os.path.join(BASE_DIR, "secrets.json")
 DEFAULT_BASE_URL = BASE_URL_OMNE
+
+# Choice sessions follow the Indian trading day, so "today" is always IST --
+# never the host clock (Vercel runs on UTC, five and a half hours behind).
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30), "IST")
+
+
+def ist_now():
+    return datetime.datetime.now(IST)
+
+
+def ist_today():
+    return ist_now().date().isoformat()
 
 # Only these files may be served by the static catch-all route. Everything else
 # (server.py, secrets.json, .choice_session.json, *.log, ...) stays private.
@@ -239,6 +252,8 @@ auth_state = {
     "vendor_id": os.environ.get("CHOICE_VENDOR_ID", ""),
     "api_key": os.environ.get("CHOICE_API_KEY", ""),
     "session_id": os.environ.get("CHOICE_SESSION_ID", ""),
+    # IST date the session was issued; a session only counts on that day.
+    "session_date": ist_today() if os.environ.get("CHOICE_SESSION_ID") else "",
     "access_token": os.environ.get("CHOICE_ACCESS_TOKEN", ""),
     "mobile_no": os.environ.get("CHOICE_MOBILE", ""),
     "base_url": os.environ.get("CHOICE_BASE_URL", DEFAULT_BASE_URL),
@@ -527,11 +542,14 @@ def extract_credentials(req_data=None, req_obj=None):
     if api_key:
         api_key = str(api_key).strip()
 
+    # The server's own session only counts on the IST day it was issued, so an
+    # app left running overnight reports "logged out" instead of sending a dead
+    # session. (CHOICE_SESSION_ID is seeded into auth_state at startup; reading
+    # it here as well let a stale env value override a fresh login.)
     session_id = (
         data.get("session_id")
         or headers.get("X-Session-Id")
-        or os.environ.get("CHOICE_SESSION_ID", "")
-        or auth_state.get("session_id", "")
+        or (auth_state.get("session_id", "") if session_is_current() else "")
     )
     if not session_id and headers.get("Authorization"):
         auth_hdr = headers.get("Authorization", "").strip()
@@ -682,7 +700,7 @@ def save_session_to_file():
     date rollover cannot strand the user without an API key."""
     try:
         data = {
-            "date": datetime.date.today().isoformat(),
+            "date": auth_state.get("session_date") or ist_today(),
             "vendor_id": auth_state["vendor_id"],
             "api_key": auth_state["api_key"],
             "session_id": auth_state["session_id"],
@@ -732,11 +750,12 @@ def load_session_from_file():
     fill_missing_credentials(data)
 
     session_is_today = (
-        data.get("date") == datetime.date.today().isoformat()
+        data.get("date") == ist_today()
         and bool(data.get("session_id"))
     )
     if session_is_today:
         auth_state["session_id"] = str(data.get("session_id", "") or "")
+        auth_state["session_date"] = data["date"]
         auth_state["access_token"] = str(data.get("access_token", "") or "")
         auth_state["logged_in"] = bool(auth_state["session_id"])
 
@@ -777,6 +796,367 @@ def save_secrets_to_file(vendor_id, api_key, mobile_no, base_url):
 # logged in before /admin/bootstrap existed.
 load_secrets_from_file()
 load_session_from_file()
+
+# ---------------------------------------------------------------------------
+# Keeping the Choice session alive
+#
+# Why logins used to "drop":
+#   * Vercel runs many short-lived copies of this server. The session lived only
+#     in the memory of the copy that handled the login (the session file cannot
+#     be written there), so the next copy -- after a few idle minutes, or on the
+#     next status poll -- had no session and the page flipped to "logged out".
+#     The session now also rides in a signed, HttpOnly cookie that any copy can
+#     restore it from.
+#   * When Choice ended a session (new trading day, or a login elsewhere) the
+#     server kept sending the dead one and only reported 401. It now logs in
+#     again by itself (at most once per RELOGIN_COOLDOWN_SECONDS) and retries.
+#   * Nothing logged in for the new day. A scheduler (desktop / local server)
+#     logs in every weekday at GROT_AUTO_LOGIN_TIME IST, and the first data
+#     request of the day logs in on its own where a scheduler cannot run.
+# ---------------------------------------------------------------------------
+SESSION_COOKIE = "grot_session"
+SESSION_COOKIE_MAX_AGE = 20 * 3600
+AUTO_LOGIN_ENABLED = os.environ.get("GROT_AUTO_LOGIN", "1") != "0"
+AUTO_LOGIN_TIME = os.environ.get("GROT_AUTO_LOGIN_TIME", "08:45")
+AUTO_LOGIN_LAST_TIME = "23:30"           # MCX closes 23:30; no point logging in later
+AUTO_LOGIN_ATTEMPTS = 3                  # per scheduled login; each try sends Choice's OTP SMS
+AUTO_LOGIN_RETRY_DELAYS = (5, 20)        # seconds between those tries
+AUTO_LOGIN_RETRY_MINUTES = 15            # wait after a failed scheduled login before the next
+AUTO_LOGIN_MAX_RUNS_PER_DAY = 4          # then stop for the day instead of spamming OTPs
+RELOGIN_COOLDOWN_SECONDS = 600           # at most one automatic re-login per 10 min after a 401
+SCHEDULER_TICK_SECONDS = 30              # wall-clock check, so sleep/hibernate cannot skip a day
+
+login_lock = threading.Lock()
+_scheduler_started = False
+_last_relogin = 0.0
+auto_login_state = {
+    "enabled": AUTO_LOGIN_ENABLED,
+    "time": AUTO_LOGIN_TIME,
+    "scheduler": False,
+    "day": "",
+    "runs_today": 0,
+    "last_failed_at": 0.0,
+    "stop_for_today": False,
+    "next_run": "",
+    "last_attempt": "",
+    "last_result": "",
+    "last_error": "",
+    "last_reason": "",
+}
+
+
+class LoginError(Exception):
+    """A failed Choice login. permanent=True means retrying cannot help today
+    (missing credentials, expired API key, key/IP rejected by Choice)."""
+
+    def __init__(self, message, status=400, permanent=False, **extra):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.permanent = permanent
+        self.extra = extra
+
+
+def session_is_current():
+    return bool(auth_state.get("session_id")) and auth_state.get("session_date") == ist_today()
+
+
+def store_session(session_id, access_token):
+    auth_state["session_id"] = str(session_id)
+    auth_state["access_token"] = str(access_token or "")
+    auth_state["session_date"] = ist_today()
+    auth_state["logged_in"] = True
+    init_choice_client()
+    save_session_to_file()
+
+
+def clear_session():
+    auth_state["session_id"] = ""
+    auth_state["access_token"] = ""
+    auth_state["session_date"] = ""
+    auth_state["logged_in"] = False
+
+
+def server_credentials():
+    return {
+        "vendor_id": str(auth_state.get("vendor_id") or "").strip(),
+        "api_key": str(auth_state.get("api_key") or "").strip(),
+        "mobile_no": str(auth_state.get("mobile_no") or "").strip(),
+        "base_url": str(auth_state.get("base_url") or DEFAULT_BASE_URL).strip().rstrip("/"),
+    }
+
+
+def _json_or_empty(resp):
+    try:
+        body = resp.json()
+        return body if isinstance(body, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _choice_login_once(creds):
+    """LoginTOTP -> GetClientLoginTOTP -> ValidateTOTP. Returns (session_id, access_token)."""
+    encoded_mobile = encode_mobile(creds["mobile_no"])
+    headers = {"VendorId": creds["vendor_id"], "Bearer": creds["api_key"], "Content-Type": "application/json"}
+    base_url = creds["base_url"]
+    try:
+        r1 = requests.post(f"{base_url}/api/OpenAPIV1/LoginTOTP", json={"MobileNo": encoded_mobile}, headers=headers, timeout=15)
+        r2 = requests.post(f"{base_url}/api/OpenAPIV1/GetClientLoginTOTP", json={"MobileNo": encoded_mobile}, headers=headers, timeout=15)
+    except requests.RequestException as e:
+        raise LoginError(f"Could not reach Choice ({type(e).__name__}). Check the internet connection.", 502)
+    r2_data = _json_or_empty(r2) if r2.status_code == 200 else {}
+    otp = r2_data.get("Response")
+    if not otp:
+        detail = r2_data.get("Message") or (r2.text or "")[:200] or f"HTTP {r2.status_code}"
+        if 401 in (r1.status_code, r2.status_code):
+            raise LoginError(
+                f"Choice rejected the API Key / Client ID (HTTP 401: {detail}). Generate a fresh API key in the "
+                f"Choice FinX portal (its Static IP must match this PC's public IP) and save it again.",
+                401, permanent=True)
+        raise LoginError(f"Could not get the login OTP from Choice: {detail}", 502 if r2.status_code >= 500 else 400)
+
+    try:
+        r3 = requests.post(f"{base_url}/api/OpenAPIV1/ValidateTOTP", json={"MobileNo": encoded_mobile, "OTP": str(otp)}, headers=headers, timeout=15)
+    except requests.RequestException as e:
+        raise LoginError(f"Could not reach Choice ({type(e).__name__}) while confirming the OTP.", 502)
+    r3_data = _json_or_empty(r3) if r3.status_code == 200 else {}
+    res_data = r3_data.get("Response", {})
+    session_id = (res_data.get("SessionId") or res_data.get("session_id")) if isinstance(res_data, dict) else res_data
+    if not session_id:
+        detail = r3_data.get("Message") or (r3.text or "")[:200] or f"HTTP {r3.status_code}"
+        raise LoginError(f"Choice did not accept the OTP (ValidateTOTP): {detail}", 502 if r3.status_code >= 500 else 400)
+    access_token = res_data.get("AccessToken") if isinstance(res_data, dict) else ""
+    auth_state["last_otp"] = str(otp)
+    return str(session_id), str(access_token or creds["api_key"])
+
+
+def perform_login(reason, creds=None, attempts=1, only_if_needed=False):
+    """
+    The one place that logs in to Choice. Serialised by login_lock so two
+    callers (scheduler, a page request, a 401 recovery) never fire two OTPs at
+    once; with only_if_needed a caller that waited simply reuses the session
+    the other one just made. Transient failures are retried; permanent ones are
+    not. Raises LoginError on failure.
+    """
+    with login_lock:
+        if only_if_needed and session_is_current():
+            return {"already": True}
+        creds = creds or server_credentials()
+        auto_login_state["last_attempt"] = ist_now().strftime("%Y-%m-%d %H:%M:%S IST")
+        auto_login_state["last_reason"] = reason
+        try:
+            if not (creds.get("mobile_no") and creds.get("vendor_id") and creds.get("api_key")):
+                raise LoginError(
+                    "No Choice credentials saved yet. Enter the Client ID, API Key and mobile number "
+                    "(desktop app window or /admin/bootstrap).", 400, permanent=True, needs_bootstrap=True)
+            key_info = jwt_expiry_info(creds["api_key"])
+            if key_info["expired"]:
+                raise LoginError(
+                    f"Your Choice API key expired on {key_info['expires_at']}. Generate a new API key in the "
+                    f"Choice FinX portal and save it (desktop app window or /admin/bootstrap).",
+                    401, permanent=True, api_key_expired=True)
+
+            for key in LONG_LIVED_KEYS:
+                if creds.get(key):
+                    auth_state[key] = creds[key]
+            last_error = None
+            for attempt in range(max(1, attempts)):
+                try:
+                    session_id, access_token = _choice_login_once(creds)
+                    break
+                except LoginError as e:
+                    last_error = e
+                    if e.permanent or attempt == attempts - 1:
+                        raise
+                    time.sleep(AUTO_LOGIN_RETRY_DELAYS[min(attempt, len(AUTO_LOGIN_RETRY_DELAYS) - 1)])
+            else:  # pragma: no cover - loop always breaks or raises
+                raise last_error
+            store_session(session_id, access_token)
+        except LoginError as e:
+            auto_login_state["last_result"] = "failed"
+            auto_login_state["last_error"] = e.message
+            print(f"Choice login failed ({reason}): {e.message}")
+            raise
+        auto_login_state["last_result"] = "ok"
+        auto_login_state["last_error"] = ""
+        print(f"Choice login OK ({reason}) for {ist_today()}")
+        return {"already": False}
+
+
+SESSION_REJECTED_RE = re.compile(r"session|unauthori[sz]ed|not\s+logged|login\s+required", re.I)
+_relogin_blocked_day = ""
+
+
+def relogin_did_not_help():
+    """A fresh session was rejected too, so the session is not the problem
+    (usually the API key's Static IP). Stop re-logging in -- each login sends an
+    OTP SMS -- until tomorrow."""
+    global _relogin_blocked_day
+    _relogin_blocked_day = ist_today()
+    print("Choice still returns 401 with a fresh session; automatic re-login paused until tomorrow.")
+
+
+def relogin_after_rejection(reason):
+    """Choice rejected the session we hold. Log in again, at most once per cooldown."""
+    global _last_relogin
+    if (not AUTO_LOGIN_ENABLED or _relogin_blocked_day == ist_today()
+            or time.time() - _last_relogin < RELOGIN_COOLDOWN_SECONDS):
+        return False
+    _last_relogin = time.time()
+    clear_session()
+    try:
+        perform_login(reason, attempts=1)
+        return True
+    except LoginError:
+        return False
+
+
+def can_auto_login():
+    creds = server_credentials()
+    return AUTO_LOGIN_ENABLED and bool(creds["vendor_id"] and creds["api_key"] and creds["mobile_no"])
+
+
+# ----- session cookie: lets every server copy (Vercel) share the day's session
+def _session_serializer():
+    from itsdangerous import URLSafeTimedSerializer
+    vendor, key = auth_state.get("vendor_id"), auth_state.get("api_key")
+    if not vendor or not key:
+        return None
+    # Keyed on the stored API key: a new key invalidates every old cookie.
+    secret = hashlib.sha256(f"grot-session-v1|{vendor}|{key}".encode("utf-8")).hexdigest()
+    return URLSafeTimedSerializer(secret, salt="choice-session")
+
+
+def _read_session_cookie(serializer):
+    raw = request.cookies.get(SESSION_COOKIE)
+    if not raw or serializer is None:
+        return None
+    try:
+        data = serializer.loads(raw, max_age=SESSION_COOKIE_MAX_AGE)
+    except Exception:
+        return None
+    if (not isinstance(data, dict) or not data.get("sid") or data.get("date") != ist_today()
+            or data.get("vid") != auth_state.get("vendor_id")):
+        return None
+    return data
+
+
+@app.before_request
+def restore_session_from_cookie():
+    if session_is_current():
+        return
+    data = _read_session_cookie(_session_serializer())
+    if data:
+        auth_state["session_id"] = data["sid"]
+        auth_state["session_date"] = data["date"]
+        auth_state["access_token"] = auth_state.get("access_token") or auth_state.get("api_key", "")
+        auth_state["logged_in"] = True
+
+
+@app.after_request
+def remember_session_in_cookie(resp):
+    if not request.path.startswith("/api/"):
+        return resp
+    serializer = _session_serializer()
+    if serializer is None:
+        return resp
+    secure = request.is_secure or request.headers.get("X-Forwarded-Proto", "") == "https"
+    if session_is_current():
+        payload = {"sid": auth_state["session_id"], "date": auth_state["session_date"], "vid": auth_state["vendor_id"]}
+        current = _read_session_cookie(serializer)
+        if current != payload:
+            resp.set_cookie(SESSION_COOKIE, serializer.dumps(payload), max_age=SESSION_COOKIE_MAX_AGE,
+                            httponly=True, samesite="Lax", secure=secure, path="/")
+    elif request.cookies.get(SESSION_COOKIE):
+        resp.delete_cookie(SESSION_COOKIE, path="/", samesite="Lax", secure=secure, httponly=True)
+    return resp
+
+
+# ----- daily scheduler (desktop app / local server; serverless has none)
+def _hhmm(text, fallback):
+    try:
+        hh, mm = (int(x) for x in str(text).strip().split(":")[:2])
+        return datetime.time(hh, mm)
+    except (ValueError, TypeError):
+        return fallback
+
+
+def auto_login_window():
+    return _hhmm(AUTO_LOGIN_TIME, datetime.time(8, 45)), _hhmm(AUTO_LOGIN_LAST_TIME, datetime.time(23, 30))
+
+
+def next_auto_login_at(now=None):
+    """The next weekday login time strictly after `now` (IST)."""
+    now = now or ist_now()
+    start, _ = auto_login_window()
+    day = now.date()
+    for _ in range(8):
+        candidate = datetime.datetime.combine(day, start, tzinfo=IST)
+        if day.weekday() < 5 and candidate > now:
+            return candidate
+        day += datetime.timedelta(days=1)
+    return None
+
+
+def auto_login_due(now=None):
+    """True when the scheduler should log in now."""
+    now = now or ist_now()
+    start, end = auto_login_window()
+    st = auto_login_state
+    if not can_auto_login() or session_is_current() or st["stop_for_today"]:
+        return False
+    if now.weekday() >= 5 or not (start <= now.time().replace(tzinfo=None) <= end):
+        return False
+    if st["runs_today"] >= AUTO_LOGIN_MAX_RUNS_PER_DAY:
+        return False
+    return time.time() - st["last_failed_at"] >= AUTO_LOGIN_RETRY_MINUTES * 60 or not st["last_failed_at"]
+
+
+def run_scheduled_login(now=None):
+    """One scheduler tick: roll the day over, log in if due, refresh next_run."""
+    now = now or ist_now()
+    st = auto_login_state
+    today = now.date().isoformat()
+    if st["day"] != today:
+        st.update(day=today, runs_today=0, last_failed_at=0.0, stop_for_today=False)
+    if auto_login_due(now):
+        st["runs_today"] += 1
+        try:
+            perform_login("daily auto-login", attempts=AUTO_LOGIN_ATTEMPTS, only_if_needed=True)
+        except LoginError as e:
+            st["last_failed_at"] = time.time()
+            st["stop_for_today"] = e.permanent
+    end_of_day = datetime.datetime.combine(now.date(), datetime.time(23, 59), tzinfo=IST)
+    if not can_auto_login():
+        nxt = None
+    elif session_is_current() or st["stop_for_today"] or st["runs_today"] >= AUTO_LOGIN_MAX_RUNS_PER_DAY:
+        nxt = next_auto_login_at(end_of_day)
+    elif st["last_failed_at"]:
+        nxt = now + datetime.timedelta(seconds=max(0, AUTO_LOGIN_RETRY_MINUTES * 60 - (time.time() - st["last_failed_at"])))
+    else:
+        nxt = next_auto_login_at(now)
+    st["next_run"] = nxt.strftime("%a %d-%b %H:%M IST") if nxt else ""
+
+
+def _auto_login_loop():
+    while True:
+        try:
+            run_scheduled_login()
+        except Exception as e:  # the loop must never die
+            print(f"Auto-login scheduler error: {e}")
+        time.sleep(SCHEDULER_TICK_SECONDS)
+
+
+def start_auto_login_scheduler():
+    """Start the daily login thread once. Not on serverless hosts, where the
+    process is frozen between requests; there the first request logs in."""
+    global _scheduler_started
+    if _scheduler_started or IS_SERVERLESS or not AUTO_LOGIN_ENABLED:
+        return False
+    _scheduler_started = True
+    auto_login_state["scheduler"] = True
+    threading.Thread(target=_auto_login_loop, name="choice-auto-login", daemon=True).start()
+    return True
 
 # Choice Scrip Master loading. A request that needs the contract list waits
 # for it (loading it itself if nothing else is), so it works on serverless
@@ -968,6 +1348,9 @@ def admin_bootstrap():
         msg = '<div class="msg warn">Client ID, API Key and mobile number are all required.</div>'
         return render_bootstrap_page(msg), 400
 
+    # A different account or key cannot keep the old account's session.
+    if (vendor_id, api_key) != (auth_state.get("vendor_id"), auth_state.get("api_key")):
+        clear_session()
     auth_state["vendor_id"] = vendor_id
     auth_state["api_key"] = api_key
     auth_state["mobile_no"] = mobile_no
@@ -1009,7 +1392,9 @@ def auth_status():
         "scrip_master_loading": scrip_master_loading(),
         "scrip_master_error": scrip_master_error,
         "base_url": creds["base_url"],
-        "client_ip": client_ip
+        "client_ip": client_ip,
+        "auto_login": {k: auto_login_state[k] for k in
+                       ("enabled", "time", "scheduler", "next_run", "last_attempt", "last_result", "last_error")},
     })
 
 @app.route("/api/client_ip", methods=["GET"])
@@ -1195,90 +1580,22 @@ def auth_validate():
 @app.route("/api/auth/login_auto", methods=["POST"])
 def auth_login_auto():
     """
-    One-click automated full login:
-    1. LoginTOTP
-    2. GetClientLoginTOTP (retrieve OTP)
-    3. ValidateTOTP (exchange OTP for SessionId)
+    One-click login (LoginTOTP -> GetClientLoginTOTP -> ValidateTOTP), using the
+    same code path as the daily auto-login. The session id, OTP and API key stay
+    on the server: the response only says whether it worked.
     """
     data = request.get_json(silent=True) or {}
     creds = extract_credentials(data, request)
-    mobile_no = creds["mobile_no"]
-    vendor_id = creds["vendor_id"]
-    api_key = creds["api_key"]
-    base_url = creds["base_url"]
-
-    if not mobile_no or not vendor_id or not api_key:
-        return jsonify({
-            "status": "error",
-            "needs_bootstrap": True,
-            "message": "Server has no Choice credentials yet. Open /admin/bootstrap to store your Client ID, API Key and mobile number (or set CHOICE_VENDOR_ID / CHOICE_API_KEY / CHOICE_MOBILE)."
-        }), 400
-
-    key_info = jwt_expiry_info(api_key)
-    if key_info["expired"]:
-        return jsonify({
-            "status": "error",
-            "api_key_expired": True,
-            "message": f"Your Choice API key expired on {key_info['expires_at']}. Generate a new API key in the Choice FinX portal and save it in /admin/bootstrap (or the desktop app)."
-        }), 401
-
-    auth_state["mobile_no"] = mobile_no
-    auth_state["vendor_id"] = vendor_id
-    auth_state["api_key"] = api_key
-    auth_state["base_url"] = base_url
-
-    # Direct Choice OpenAPI login flow
-    encoded_mobile = encode_mobile(mobile_no)
-    headers = {"VendorId": vendor_id, "Bearer": api_key, "Content-Type": "application/json"}
-    
     try:
-        # Step 1: LoginTOTP
-        r1 = requests.post(f"{base_url}/api/OpenAPIV1/LoginTOTP", json={"MobileNo": encoded_mobile}, headers=headers, timeout=15)
-        # Step 2: GetClientLoginTOTP
-        r2 = requests.post(f"{base_url}/api/OpenAPIV1/GetClientLoginTOTP", json={"MobileNo": encoded_mobile}, headers=headers, timeout=15)
-        r2_data = r2.json() if r2.status_code == 200 else {}
-        otp = r2_data.get("Response")
-        if not otp:
-            detail = r2_data.get("Message") or r2.text or f"HTTP {r2.status_code}"
-            if r2.status_code == 401 or r1.status_code == 401:
-                return jsonify({
-                    "status": "error",
-                    "message": f"Choice rejected your API Key / Vendor ID (HTTP {r2.status_code}: {detail}). Please generate a fresh API key in Choice FinX Portal and update it in /admin/bootstrap."
-                }), 401
-            return jsonify({"status": "error", "message": f"Could not get OTP from Choice: {detail}"}), 400
-
-        # Step 3: ValidateTOTP
-        r3 = requests.post(f"{base_url}/api/OpenAPIV1/ValidateTOTP", json={"MobileNo": encoded_mobile, "OTP": str(otp)}, headers=headers, timeout=15)
-        r3_data = r3.json() if r3.status_code == 200 else {}
-        
-        res_data = r3_data.get("Response", {})
-        session_id = res_data.get("SessionId") if isinstance(res_data, dict) else res_data
-        if not session_id:
-            return jsonify({"status": "error", "message": f"ValidateTOTP failed: {r3_data.get('Message') or r3.text}"}), 400
-
-        access_token = res_data.get("AccessToken", api_key) if isinstance(res_data, dict) else api_key
-
-        auth_state["session_id"] = str(session_id)
-        auth_state["access_token"] = str(access_token)
-        auth_state["logged_in"] = True
-        auth_state["last_otp"] = str(otp)
-
-        init_choice_client()
-        save_session_to_file()
-
-        return jsonify({
-            "status": "success",
-            "message": f"Choice 1-Click Login successful! (OTP: {otp})",
-            "session_id": str(session_id),
-            "access_token": str(access_token),
-            "vendor_id": vendor_id,
-            "api_key": api_key,
-            "mobile_no": mobile_no,
-            "base_url": base_url,
-            "logged_in": True
-        })
-    except Exception as e:
-        return jsonify({"status": "error", "message": f"Auto-login failed: {str(e)}"}), 500
+        perform_login("1-Click Login", creds={k: creds[k] for k in LONG_LIVED_KEYS}, attempts=2)
+    except LoginError as e:
+        return jsonify({"status": "error", "message": e.message, **e.extra}), e.status
+    return jsonify({
+        "status": "success",
+        "message": "Choice login successful. The session stays active for today, and the app logs in again automatically each trading day.",
+        "vendor_id": auth_state["vendor_id"],
+        "logged_in": True,
+    })
 
 @app.route("/api/auth/manual", methods=["POST"])
 def auth_manual():
@@ -1547,11 +1864,22 @@ def get_historical_candles():
             "message": f"Your Choice API key expired on {key_info['expires_at']}. Generate a new API key in the Choice FinX portal, save it in /admin/bootstrap, and click 1-Click Login."
         }), 401
 
+    # Sessions the server manages itself can be renewed by the server; a session
+    # the caller passed in explicitly is the caller's to renew.
+    server_session = not (data.get("session_id") or request.headers.get("X-Session-Id")
+                          or request.headers.get("Authorization"))
     if not creds.get("session_id"):
-        return jsonify({
-            "status": "error",
-            "message": "No active Choice session for today. Please click 'Login' → '1-Click Login' in the top bar first."
-        }), 401
+        if not (server_session and can_auto_login()):
+            return jsonify({
+                "status": "error",
+                "message": "No active Choice session for today. Please click 'Login' → '1-Click Login' in the top bar first."
+            }), 401
+        # First data request of the day (or a host with no scheduler): log in now.
+        try:
+            perform_login("first data request of the day", attempts=2, only_if_needed=True)
+        except LoginError as e:
+            return jsonify({"status": "error", "message": f"Automatic Choice login failed: {e.message}", **e.extra}), e.status
+        creds = extract_credentials(data, request)
 
     # Direct HTTP Request with 1980 epoch dates
     from_sec = parse_date_to_1980_seconds(from_date, is_end=False)
@@ -1569,61 +1897,73 @@ def get_historical_candles():
         "Interval": interval
     }
 
-    req_headers = get_headers(creds, req_obj=request)
-    urls_to_try = [primary_url, alt_url]
-    last_resp_text = ""
-    last_status = 500
+    for attempt in range(2):
+        req_headers = get_headers(creds, req_obj=request)
+        urls_to_try = [primary_url, alt_url]
+        last_resp_text = ""
+        last_status = 500
 
-    for current_url in urls_to_try:
-        try:
-            resp = requests.post(current_url, json=payload, headers=req_headers, timeout=30)
-            last_status = resp.status_code
-            last_resp_text = resp.text
+        for current_url in urls_to_try:
+            try:
+                resp = requests.post(current_url, json=payload, headers=req_headers, timeout=30)
+                last_status = resp.status_code
+                last_resp_text = resp.text
 
-            if resp.status_code == 200:
-                res_json = resp.json()
-                if res_json.get("Status") == "Success":
-                    chart_resp = res_json.get("Response") or {}
-                    history = chart_resp.get("lstChartHistory") or []
-                    divisor = float(chart_resp.get("PriceDivisor", 1) or 1)
-                    epoch_1980 = datetime.datetime(1980, 1, 1)
+                if resp.status_code == 200:
+                    res_json = resp.json()
+                    if res_json.get("Status") == "Success":
+                        chart_resp = res_json.get("Response") or {}
+                        history = chart_resp.get("lstChartHistory") or []
+                        divisor = float(chart_resp.get("PriceDivisor", 1) or 1)
+                        epoch_1980 = datetime.datetime(1980, 1, 1)
 
-                    bars = []
-                    for row in history:
-                        parts = str(row).split(",")
-                        if len(parts) >= 6:
-                            sec_offset = int(float(parts[0]))
-                            dt_obj = epoch_1980 + datetime.timedelta(seconds=sec_offset)
-                            bars.append({
-                                "dt": dt_obj.strftime("%Y-%m-%d %H:%M:%S"),
-                                "o": float(parts[1]) / divisor,
-                                "h": float(parts[2]) / divisor,
-                                "l": float(parts[3]) / divisor,
-                                "c": float(parts[4]) / divisor,
-                                "v": float(parts[5])
+                        bars = []
+                        for row in history:
+                            parts = str(row).split(",")
+                            if len(parts) >= 6:
+                                sec_offset = int(float(parts[0]))
+                                dt_obj = epoch_1980 + datetime.timedelta(seconds=sec_offset)
+                                bars.append({
+                                    "dt": dt_obj.strftime("%Y-%m-%d %H:%M:%S"),
+                                    "o": float(parts[1]) / divisor,
+                                    "h": float(parts[2]) / divisor,
+                                    "l": float(parts[3]) / divisor,
+                                    "c": float(parts[4]) / divisor,
+                                    "v": float(parts[5])
+                                })
+
+                        if bars:
+                            return jsonify({
+                                "status": "success",
+                                "count": len(bars),
+                                "bars": bars,
+                                "gateway": current_url
                             })
-
-                    if bars:
-                        return jsonify({
-                            "status": "success",
-                            "count": len(bars),
-                            "bars": bars,
-                            "gateway": current_url
-                        })
+                        else:
+                            is_avail = chart_resp.get("IsDataAvailable", False)
+                            return jsonify({
+                                "status": "error",
+                                "message": f"Choice OpenAPI connected successfully, but returned no candles for Token {token} on Segment {segment_id} (IsDataAvailable={is_avail}).\n\nTips:\n• For NIFTY 50 Index use Token: 26000 (Segment: 1)\n• For BANKNIFTY Index use Token: 26009 (Segment: 1)\n• For SENSEX Index use Token: 1 (Segment: 3)\n• For stocks, search by name in the Symbol box.\n• Ensure the selected date range contains active market trading days.",
+                                "raw": res_json
+                            }), 404
                     else:
-                        is_avail = chart_resp.get("IsDataAvailable", False)
-                        return jsonify({
-                            "status": "error",
-                            "message": f"Choice OpenAPI connected successfully, but returned no candles for Token {token} on Segment {segment_id} (IsDataAvailable={is_avail}).\n\nTips:\n• For NIFTY 50 Index use Token: 26000 (Segment: 1)\n• For BANKNIFTY Index use Token: 26009 (Segment: 1)\n• For SENSEX Index use Token: 1 (Segment: 3)\n• For stocks, search by name in the Symbol box.\n• Ensure the selected date range contains active market trading days.",
-                            "raw": res_json
-                        }), 404
-                else:
-                    last_status = 400
-                    last_resp_text = res_json.get("Message") or res_json.get("Reason") or resp.text
-        except Exception as e:
-            last_status = 502
-            last_resp_text = str(e)
+                        last_resp_text = res_json.get("Message") or res_json.get("Reason") or resp.text
+                        # Choice can report a dead session as HTTP 200 + an error message.
+                        last_status = 401 if SESSION_REJECTED_RE.search(str(last_resp_text)) else 400
+            except Exception as e:
+                last_status = 502
+                last_resp_text = str(e)
+                continue
+
+        # Choice ended the session (new day, or a login elsewhere): log in again
+        # once and repeat the request instead of leaving the user logged out.
+        if (last_status == 401 and attempt == 0 and server_session
+                and relogin_after_rejection("Choice rejected the session (401)")):
+            creds = extract_credentials(data, request)
             continue
+        if last_status == 401 and attempt == 1:
+            relogin_did_not_help()
+        break
 
     client_ip = _extract_public_client_ip(request)
 
@@ -1649,5 +1989,6 @@ if __name__ == "__main__":
     print("  Choice SDK: Direct HTTP + Lightweight ScripMaster")
     print(f"  Session Status: {'Active Logged In' if auth_state['logged_in'] else 'Login Required'}")
     print("=" * 65)
+    start_auto_login_scheduler()
     app.run(host="0.0.0.0", port=port, debug=False)
 
