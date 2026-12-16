@@ -884,6 +884,12 @@ def audit_session_keeping():
             before = logins()
             r = client.post("/api/historical", json=hist)
             assert r.status_code == 200 and logins() == before, "restored session must fetch without a new login"
+            # A fresh copy whose env values carry a pasted trailing newline must still read the cookie.
+            server.auth_state.update(vendor_id="V1\n", api_key=valid_jwt + " \n")
+            server.clear_session()
+            assert client.get("/api/auth/status").get_json()["logged_in"] is True, \
+                "padded env credentials must not break cookie restore"
+            server.auth_state.update(vendor_id="V1", api_key=valid_jwt)
             print("PASS: a fresh server copy restores today's session from the cookie (no new login, no logout).")
 
             # 3. A tampered or yesterday's cookie is ignored, and yesterday's in-memory session is not 'logged in'.

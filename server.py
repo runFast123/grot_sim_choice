@@ -249,14 +249,15 @@ class ChoiceScripMaster:
                     pass
 auth_state = {
     "logged_in": False,
-    "vendor_id": os.environ.get("CHOICE_VENDOR_ID", ""),
-    "api_key": os.environ.get("CHOICE_API_KEY", ""),
-    "session_id": os.environ.get("CHOICE_SESSION_ID", ""),
+    # Env values are trimmed: hosting dashboards often keep a pasted trailing newline.
+    "vendor_id": os.environ.get("CHOICE_VENDOR_ID", "").strip(),
+    "api_key": os.environ.get("CHOICE_API_KEY", "").strip(),
+    "session_id": os.environ.get("CHOICE_SESSION_ID", "").strip(),
     # IST date the session was issued; a session only counts on that day.
     "session_date": ist_today() if os.environ.get("CHOICE_SESSION_ID") else "",
     "access_token": os.environ.get("CHOICE_ACCESS_TOKEN", ""),
-    "mobile_no": os.environ.get("CHOICE_MOBILE", ""),
-    "base_url": os.environ.get("CHOICE_BASE_URL", DEFAULT_BASE_URL),
+    "mobile_no": os.environ.get("CHOICE_MOBILE", "").strip(),
+    "base_url": os.environ.get("CHOICE_BASE_URL", DEFAULT_BASE_URL).strip().rstrip("/") or DEFAULT_BASE_URL,
     "last_otp": "",
     "user_details": {}
 }
@@ -1019,7 +1020,11 @@ def can_auto_login():
 # ----- session cookie: lets every server copy (Vercel) share the day's session
 def _session_serializer():
     from itsdangerous import URLSafeTimedSerializer
-    vendor, key = auth_state.get("vendor_id"), auth_state.get("api_key")
+    # Trimmed exactly as the login path trims them: env values pasted into a
+    # host's settings often carry a trailing newline, and a copy of the server
+    # that keyed the cookie on the raw value could never read it back.
+    creds = server_credentials()
+    vendor, key = creds["vendor_id"], creds["api_key"]
     if not vendor or not key:
         return None
     # Keyed on the stored API key: a new key invalidates every old cookie.
@@ -1036,7 +1041,7 @@ def _read_session_cookie(serializer):
     except Exception:
         return None
     if (not isinstance(data, dict) or not data.get("sid") or data.get("date") != ist_today()
-            or data.get("vid") != auth_state.get("vendor_id")):
+            or data.get("vid") != server_credentials()["vendor_id"]):
         return None
     return data
 
@@ -1062,7 +1067,8 @@ def remember_session_in_cookie(resp):
         return resp
     secure = request.is_secure or request.headers.get("X-Forwarded-Proto", "") == "https"
     if session_is_current():
-        payload = {"sid": auth_state["session_id"], "date": auth_state["session_date"], "vid": auth_state["vendor_id"]}
+        payload = {"sid": auth_state["session_id"], "date": auth_state["session_date"],
+                   "vid": server_credentials()["vendor_id"]}
         current = _read_session_cookie(serializer)
         if current != payload:
             resp.set_cookie(SESSION_COOKIE, serializer.dumps(payload), max_age=SESSION_COOKIE_MAX_AGE,
